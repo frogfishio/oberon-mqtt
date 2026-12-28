@@ -1,0 +1,142 @@
+MODULE Rules;
+(* Servers that break the rules or go over the limits, and noise. *)
+IMPORT MQTT, Peer, Text, Random;
+
+VAR c: MQTT.Client; o: MQTT.Options;
+
+(* What the server says to a client that waits for messages. *)
+PROCEDURE Says(hex: STRING; status: INTEGER);
+VAR m: MQTT.Message;
+BEGIN
+  Peer.Scene("Rules.Says, " + hex);
+  Peer.Open(c); Peer.Say(hex); Peer.Go; ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), status)); ASSERT(~MQTT.Connected(c));
+  ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.Lost)); MQTT.Close(c)
+END Says;
+
+PROCEDURE Messages;
+BEGIN
+  (* Answers that nobody asked for. *)
+  Says("20 02 00 00", MQTT.Corrupt); Says("40 02 00 01", MQTT.Corrupt); Says("90 03 00 01 00", MQTT.Corrupt);
+  Says("b0 02 00 01", MQTT.Corrupt); Says("d0 00", MQTT.Corrupt);
+  (* Packets that only a client sends, or nobody. *)
+  Says("10 0d 00 04 4d 51 54 54 04 02 00 3c 00 01 63", MQTT.Corrupt); Says("82 06 00 01 00 01 74 00", MQTT.Corrupt);
+  Says("c0 00", MQTT.Corrupt); Says("e0 00", MQTT.Corrupt); Says("00 00", MQTT.Corrupt); Says("f0 00", MQTT.Corrupt);
+  (* QoS 2 *)
+  Says("34 05 00 01 74 00 01", MQTT.Unsupported); Says("62 02 00 01", MQTT.Unsupported); Says("36 05 00 01 74 00 01", MQTT.Corrupt);
+  (* Topics, identifiers and lengths. *)
+  Says("30 05 00 03 61 2f 23", MQTT.Corrupt); Says("30 02 00 00", MQTT.Corrupt); Says("30 04 00 02 61 00", MQTT.Corrupt);
+  Says("30 04 00 02 c0 80", MQTT.Corrupt); Says("32 05 00 01 74 00 00", MQTT.Corrupt); Says("38 03 00 01 74", MQTT.Corrupt);
+  Says("30 ff ff ff ff 01", MQTT.Corrupt); Says("30 03 00 05 74", MQTT.Corrupt); Says("48 54 54 50 2f 31 2e 31", MQTT.Corrupt);
+  (* 256 MB are announced, and refused before they come. *)
+  Says("30 ff ff ff 7f 00 01 74", MQTT.TooLarge)
+END Messages;
+
+(* An identifier must not be used for two messages at once. *)
+PROCEDURE Twice;
+VAR m: MQTT.Message;
+BEGIN
+  Peer.Open(c); Peer.Say("32 05 00 01 61 00 07 32 05 00 01 62 00 07"); Peer.Hear(9); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), MQTT.Ok)); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Corrupt)); MQTT.Close(c);
+  Peer.Open(c); Peer.Hear(9); Peer.Say("32 05 00 01 61 00 07 32 05 00 01 62 00 07 40 02 00 01"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Corrupt)); ASSERT(MQTT.Unacknowledged(c) = 1);
+  ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "a")); ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.Lost)); MQTT.Close(c)
+END Twice;
+
+PROCEDURE Greets(hex: STRING; status: INTEGER);
+BEGIN
+  Peer.Scene("Rules.Greets, " + hex);
+  Peer.Greet(hex); Peer.Go; ASSERT(Peer.Is(MQTT.Connect(c, "127.0.0.1", Peer.port, "c"), status)); ASSERT(~MQTT.Connected(c))
+END Greets;
+
+PROCEDURE Publishes(hex: STRING);
+BEGIN
+  Peer.Scene("Rules.Publishes, " + hex);
+  Peer.Open(c); Peer.Hear(9); Peer.Say(hex); Peer.Go; ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Corrupt));
+  ASSERT((MQTT.Unacknowledged(c) = 1) & (MQTT.Uncertain(c) = 1)); MQTT.Close(c)
+END Publishes;
+
+PROCEDURE Subscribes(hex: STRING);
+VAR granted: INTEGER;
+BEGIN
+  Peer.Scene("Rules.Subscribes, " + hex);
+  Peer.Open(c); Peer.Hear(8); Peer.Say(hex); Peer.Go; granted := 7;
+  ASSERT(Peer.Is(MQTT.Subscribe(c, "t", 0, granted), MQTT.Corrupt)); ASSERT(granted = 7); ASSERT(~MQTT.Connected(c)); MQTT.Close(c)
+END Subscribes;
+
+PROCEDURE Answers;
+BEGIN
+  Greets("30 03 00 01 74", MQTT.Corrupt); Greets("40 02 00 01", MQTT.Corrupt); Greets("20 02 01 00", MQTT.Corrupt); (* a clean session *)
+  Greets("20 02 00 06", MQTT.Corrupt); Greets("20 02 01 05", MQTT.Corrupt); Greets("20 03 00 00 00", MQTT.Corrupt);
+  Publishes("40 02 00 02"); Publishes("b0 02 00 01"); Publishes("90 03 00 01 00"); Publishes("40 03 00 01 00"); Publishes("40 02 00 00");
+  Subscribes("90 03 00 02 00"); Subscribes("90 04 00 01 00 00"); Subscribes("90 03 00 01 01"); Subscribes("90 03 00 01 03");
+  Subscribes("90 02 00 01"); Subscribes("b0 02 00 01"); Subscribes("40 02 00 01")
+END Answers;
+
+PROCEDURE Limits;
+VAR m: MQTT.Message; i: INTEGER;
+BEGIN
+  Peer.Defaults(o); o.maxPacketBytes := 7; Peer.OpenWith(c, o);
+  Peer.Hear(9); Peer.Say("40 02 00 01"); Peer.Say("30 07 00 01 74 61 62 63 64"); Peer.Go;
+  (* Refused, and the connection goes on. *)
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "abc", 1), MQTT.TooLarge)); ASSERT(Peer.Is(MQTT.Publish(c, "t", "abcde", 0), MQTT.TooLarge));
+  ASSERT(MQTT.Unacknowledged(c) = 0); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Ok)); ASSERT(LEN(Peer.HeardBytes()) = 9);
+  ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), MQTT.Ok)); Peer.Say("30 08 00 01 74 61 62 63 64 65"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), MQTT.TooLarge)); ASSERT(~MQTT.Connected(c));
+  (* Two may wait, of 4 bytes together. Messages that nobody waits for are not read. *)
+  FOR i := 0 TO 2 DO
+    Peer.Defaults(o); o.maxPacketBytes := 7; o.maxWaiting := 2; o.maxWaitingBytes := 100;
+    IF i = 2 THEN o.maxWaiting := 9; o.maxWaitingBytes := 7 END;
+    Peer.OpenWith(c, o); Peer.Hear(9);
+    IF i = 0 THEN Peer.Say("30 03 00 01 61 30 03 00 01 62") ELSE Peer.Say("30 06 00 01 61 78 78 78 30 06 00 01 62 78 78 78 30 03 00 01 63") END;
+    Peer.Say("40 02 00 01"); Peer.Go;
+    IF i = 0 THEN ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Ok)); ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.Ok)); ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.Ok));
+      ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.NoMessage))
+    ELSE
+      ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.TooLarge)); ASSERT(MQTT.Unacknowledged(c) = 1);
+      ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "a"));
+      IF i = 1 THEN ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "b")) END;
+      ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.Lost))
+    END;
+    MQTT.Close(c)
+  END;
+  Peer.OpenWith(c, o); Peer.Say("30 03 00 01 61 30 03 00 01 61 30 03 00 01 61 30 03 00 01 61"); Peer.Go;   (* tests/endless has it with all four there *)
+  FOR i := 1 TO 4 DO ASSERT(Peer.Is(MQTT.KeepAlive(c), MQTT.Ok)); ASSERT(Peer.Is(MQTT.Publish(c, "t", "", 0), MQTT.Ok)) END;
+  FOR i := 1 TO 4 DO ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), MQTT.Ok)) END; MQTT.Close(c);
+  (* One message can be kept. *)
+  Peer.Defaults(o); o.maxKept := 1; Peer.OpenWith(c, o); Peer.Hear(9); Peer.Hang; Peer.Go;
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Lost)); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.NoSpace));
+  ASSERT(MQTT.Unacknowledged(c) = 1); MQTT.Close(c)
+END Limits;
+
+(* Valid messages with random damage, and calls of every kind on them. Whatever comes,
+   a call returns a status that says so, and a message that is given is a valid one. *)
+PROCEDURE Noise;
+VAR s: Random.State; round, i, n, status, granted, bad: INTEGER; m: MQTT.Message; block: ARRAY 60 OF BYTE; good: BYTES;
+BEGIN
+  Random.Seed(s, 42); good := Peer.Hex("32 07 00 01 74 00 07 68 69 30 05 00 01 75 68 69 40 02 00 01 90 03 00 01 00 32 81 00 00 01 00 01 00 01 02 03 d0 00 b0 02 00 01 30 0c 00 03 61 2f 62 31 32 33 34 35 36 37");
+  FOR round := 1 TO 60 DO
+    FOR i := 0 TO 59 DO IF i < LEN(good) THEN block[i] := good[i] ELSE block[i] := Random.Next(s) MOD 256 END END;
+    n := Random.Next(s) MOD 4; FOR i := 0 TO n DO block[Random.Next(s) MOD 40] := Random.Next(s) MOD 256 END;
+    IF ODD(round) THEN block[Random.Next(s) MOD 9] := Random.Next(s) MOD 8 END;
+    Peer.Open(c); Peer.Pieces(1 + Random.Next(s) MOD 60); Peer.SayBytes(BYTES(block)); Peer.Hang; Peer.Go; i := 0;
+    REPEAT
+      INC(i); granted := 7;
+      CASE (round + i) MOD 5 OF
+        0: status := MQTT.Publish(c, "t", "hi", 1)
+      | 1: status := MQTT.Subscribe(c, "t", 1, granted)
+      | 2: status := MQTT.Unsubscribe(c, "t")
+      | 3, 4: status := MQTT.Receive(c, 1000, m); IF status = MQTT.Ok THEN ASSERT(MQTT.Matches(m.topic, m.topic)) END
+      END;
+      ASSERT(i < 100)
+    UNTIL ~MQTT.Connected(c);
+    ASSERT((status = MQTT.Lost) OR (status = MQTT.Corrupt) OR (status = MQTT.Unsupported) OR (status = MQTT.TooLarge));
+    IF status # MQTT.Lost THEN INC(bad) END;
+    MQTT.Close(c)
+  END;
+  ASSERT(bad > 15)
+END Noise;
+
+PROCEDURE Run*;
+BEGIN Peer.Scene("Rules.Messages"); Messages; Peer.Scene("Rules.Twice"); Twice; Peer.Scene("Rules.Answers"); Answers; Peer.Scene("Rules.Limits"); Limits; Peer.Scene("Rules.Noise"); Noise
+END Run;
+END Rules.

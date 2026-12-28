@@ -1,0 +1,107 @@
+MODULE Main;
+(* MQTT through real TLS, against `openssl s_server` on this computer. *)
+IMPORT MQTT, S := Partner, Certificates := TLS.Certificates, Process, IO, IO.Console, IO.Files, Text;
+
+CONST Size = 2400000; Small = 10000;
+
+VAR options: MQTT.Options; wide: BYTES; notRun: BOOLEAN;
+
+PROCEDURE Raw(s: STRING): BYTES;
+RETURN Text.Encode(s)
+END Raw;
+
+(* Bytes from hexadecimal, as in the tests of the client. *)
+PROCEDURE H(hex: STRING): BYTES;
+VAR data: BYTES; one: ARRAY 1 OF BYTE; i: INTEGER;
+  PROCEDURE Digit(c: CHAR): INTEGER;
+  RETURN (ORD(c) - 48) - 7 * ORD(c >= "A")
+  END Digit;
+BEGIN FOR i := 0 TO LEN(hex) - 1 BY 3 DO one[0] := Digit(hex[i]) * 16 + Digit(hex[i + 1]); data := data + BYTES(one) END
+RETURN data
+END H;
+
+(* A length as MQTT writes it, in bytes of seven bits. *)
+PROCEDURE Length(n: INTEGER): BYTES;
+VAR b: ARRAY 4 OF BYTE; i, rest: INTEGER;
+BEGIN rest := n; FOR i := 0 TO 3 DO b[i] := rest MOD 128 + 128 * ORD(i < 3); rest := rest DIV 128 END
+RETURN BYTES(b)
+END Length;
+
+PROCEDURE Serve;
+BEGIN
+  S.Hear(H("10 1B 00 04 4D 51 54 54 04 C2 00 3C 00 03 61 64 61 00 03 61 6E 6E 00 05 74 69 64 61 6C")); S.Say(H("20 02 00 00"));
+  IF S.Told() = "stall" THEN WHILE S.Told() = "stall" DO S.Sleep(20) END; S.Total
+  ELSE
+    (* Read nothing for a while, so that the system of the client is full when its last bytes come. *)
+    S.Sleep(3000); S.Hear(H("30") + Length(6 + Size) + H("00 04 74 69 64 65") + wide); S.Note("the wide one");
+    S.Hear(H("32 0A 00 04 74 69 64 65 00 01 6C 6F")); S.Say(H("40 02 00 01 30 08 00 04 74 69 64 65 68 69"));
+    S.Hear(H("E0 00")); S.End
+  END
+END Serve;
+
+PROCEDURE Open(VAR c: MQTT.Client; host: STRING): INTEGER;
+VAR status, tries, port: INTEGER;
+BEGIN
+  port := S.Start();
+  REPEAT status := MQTT.ConnectWith(c, host, port, options) UNTIL (status # MQTT.CannotOpen) OR ~S.Again(tries)
+RETURN status
+END Open;
+
+PROCEDURE Say(text: STRING); BEGIN ASSERT(Console.PrintLine(text) = IO.Ok) END Say;
+
+(* macOS gives all connections of the computer little memory together. *)
+PROCEDURE IsMac(): BOOLEAN;
+VAR f: Files.File; is: BOOLEAN;
+BEGIN is := Files.OpenRead(f, "/System/Library/CoreServices/SystemVersion.plist") = IO.Ok; IF is THEN ASSERT(Files.Close(f) = IO.Ok) END
+RETURN is
+END IsMac;
+
+(* The server reads nothing until the client has given up. Every message at QoS 0 that was reported as sent must arrive whole: none
+   may be left inside of TLS, because nothing happens between two calls. A message is one record, so the last one that is taken
+   finds the system full. A system that still takes more after most bytes is not
+   filled up. On Linux the program then ends with 3. On macOS, which holds about as much as that, only this part is left out. *)
+PROCEDURE Stalled;
+VAR c: MQTT.Client; o: MQTT.Options; status, count, total, at, most: INTEGER; block: ARRAY Small OF BYTE; small: BYTES;
+BEGIN
+  small := BYTES(block); most := 8000000; IF IsMac() THEN most := 2900000 END; o := options; options.timeoutMillis := 15000; S.Tell("stall"); status := Open(c, "127.0.0.1");
+  IF status # MQTT.Ok THEN Say(MQTT.Explain(c, status)); ASSERT(FALSE) END;
+  REPEAT status := MQTT.PublishBytes(c, "tide", small, 0); IF status = MQTT.Ok THEN INC(count) END UNTIL (status # MQTT.Ok) OR (count * Small >= most);
+  Say("Stalled: taken were " + (Text.FromInt(count * Small) + " bytes, and nobody read"));
+  IF status # MQTT.Ok THEN ASSERT(status = MQTT.Timeout)
+  ELSIF IsMac() THEN Say("Stalled: LEFT OUT, neither passed nor failed. This time macOS held all of it, and the test may not send more.")
+  ELSE notRun := TRUE; Say("NOT RUN: this system holds more than that, and the test would have to send too much.")
+  END;
+  MQTT.Close(c); S.Tell("go"); options := o;
+  ASSERT(Text.ParseInt(S.Heard(), total, at) = 0); ASSERT(total >= count * (Small + 9))
+END Stalled;
+
+PROCEDURE Tests;
+VAR c: MQTT.Client; m: MQTT.Message; none: Certificates.List; tries, status: INTEGER;
+BEGIN
+  MQTT.Defaults(options); options.timeoutMillis := 60000; options.clientId := "ada"; options.user := "ann"; options.password := "tidal"; options.tls := TRUE; S.Prepare(options.roots); S.Tell("");
+  (* If this fails, the partner ends as well, and first says all it has to say, so that the two do not write at the same time. *)
+  status := Open(c, "127.0.0.1");
+  IF status # MQTT.Ok THEN Say("Connecting ended with: " + MQTT.Explain(c, status)); Say("The partner heard: " + S.Heard()) END;
+  ASSERT(status = MQTT.Ok); (* trusted *)
+  Say("connected");
+  (* When a QoS 0 message is reported as sent, nothing of it waits for the next call. *)
+  ASSERT(MQTT.PublishBytes(c, "tide", wide, 0) = MQTT.Ok); WHILE (S.Noted() # "the wide one") & S.Again(tries) DO END; ASSERT(S.Noted() = "the wide one");
+  Say("all of it went out");
+  ASSERT(MQTT.Publish(c, "tide", "lo", 1) = MQTT.Ok); ASSERT(MQTT.Receive(c, 10000, m) = MQTT.Ok); ASSERT((m.topic = "tide") & (m.payload = Raw("hi")));
+  Say("closing"); MQTT.Close(c); Say("closed"); ASSERT(S.Heard() = "all of it");
+  Say("stalled"); Stalled;
+  ASSERT(Open(c, "localhost") = MQTT.NotSecure); ASSERT(MQTT.Explain(c, MQTT.NotSecure) = "The connection to the server could not be protected. The certificate for 127.0.0.1 is not valid for localhost."); ASSERT(S.Heard() = "nothing");
+  options.roots := none; ASSERT(Open(c, "127.0.0.1") = MQTT.NotSecure); ASSERT(Text.Contains(MQTT.Explain(c, MQTT.NotSecure), "is not among the trusted ones")); ASSERT(S.Heard() = "nothing")
+END Tests;
+
+PROCEDURE main(): INTEGER;
+VAR first, long: STRING;
+BEGIN
+  ASSERT(Process.Argument(0, first) = Process.Ok);
+  IF (first # "serve") OR (S.Told() # "stall") THEN
+    ASSERT(Text.Repeat("0123456789 and so on until it is full..\n", Size DIV 40, long)); ASSERT(LEN(long) = Size); wide := Raw(long)
+  END;
+  IF first = "serve" THEN Serve ELSE Tests END
+RETURN 3 * ORD(notRun)   (* neither passed nor failed *)
+END main;
+END Main.

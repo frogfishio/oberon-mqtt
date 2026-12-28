@@ -1,0 +1,42 @@
+MODULE Main;
+(* A thermometer and its display in one program. It wants the address of an MQTT server
+   as its argument, for example 127.0.0.1, and asks for it if there is none. *)
+IMPORT MQTT, C := IO.Console, IO, Process;
+
+PROCEDURE Show(VAR c: MQTT.Client): INTEGER;
+VAR m: MQTT.Message; text: STRING; status: INTEGER;
+BEGIN
+  status := MQTT.Receive(c, 1000, m);
+  WHILE status = MQTT.Ok DO
+    IF MQTT.AsText(m, text) # MQTT.Ok THEN text := "(not text)" END;
+    IF MQTT.Matches("demo/+/temperature", m.topic) THEN
+      ASSERT(C.PrintLine(m.topic + " is " + text + " degrees") = IO.Ok)
+    ELSE ASSERT(C.PrintLine(m.topic + ": " + text) = IO.Ok)
+    END;
+    (* Receiving the next one acknowledges this one. *)
+    status := MQTT.Receive(c, 1000, m)
+  END
+RETURN status
+END Show;
+
+PROCEDURE Demo(server: STRING);
+VAR c: MQTT.Client; status, granted: INTEGER;
+BEGIN
+  DEFER MQTT.Close(c);
+  status := MQTT.Connect(c, server, 1883, "oberon-demo");   (* without TLS *)
+  IF status = MQTT.Ok THEN status := MQTT.Subscribe(c, "demo/#", MQTT.AtLeastOnce, granted) END;
+  IF status = MQTT.Ok THEN status := MQTT.Publish(c, "demo/kitchen/temperature", "21.5", MQTT.AtLeastOnce) END;
+  IF status = MQTT.Ok THEN status := MQTT.Publish(c, "demo/door", "open", MQTT.AtMostOnce) END;
+  IF status = MQTT.Ok THEN status := Show(c) END;
+  IF status # MQTT.NoMessage THEN ASSERT(C.PrintLine(MQTT.Describe(status)) = IO.Ok) END
+END Demo;
+
+PROCEDURE main(): INTEGER;
+VAR server: STRING;
+BEGIN
+  IF Process.Argument(0, server) = Process.Ok THEN Demo(server)
+  ELSE ASSERT(C.PrintLine("Which server? Give its address, for example 127.0.0.1.") = IO.Ok)
+  END
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,142 @@
+MODULE Main;
+(* The packet core alone, also without a heap. *)
+IMPORT P := MQTT.Packet, Bytes, Random, Check, Cases;
+
+CONST Full = P.MaxText;
+
+VAR reader: P.Reader; long: ARRAY Full + 1 OF BYTE; out: ARRAY P.MaxHead OF BYTE; topic: ARRAY Full OF BYTE;
+
+(* The example of section 2.2.3: 321 is 193 + 2 * 128. *)
+PROCEDURE Length;
+VAR h: P.Head; used: INTEGER;
+BEGIN
+  long[0] := ORD("a"); h.name.count := 1; h.size := 318;
+  ASSERT(P.BeginPublish(out, used, long, h) = P.Ok);
+  ASSERT((used = 6) & (out[0] = 48) & (out[1] = 193) & (out[2] = 2) & (out[4] = 1) & (out[5] = 97))
+END Length;
+
+PROCEDURE Small;
+VAR used: INTEGER; a: ARRAY 8 OF BYTE;
+BEGIN
+  ASSERT(P.Acknowledge(a, used, 258) = P.Ok); ASSERT(P.Ping(a, used) = P.Ok); ASSERT(P.Disconnect(a, used) = P.Ok);
+  ASSERT((used = 8) & (a[0] = 64) & (a[1] = 2) & (a[2] = 1) & (a[3] = 2) & (a[4] = 192) & (a[5] = 0) & (a[6] = 224) & (a[7] = 0));
+  ASSERT(P.Ping(a, used) = P.NoSpace); used := 7; ASSERT(P.Disconnect(a, used) = P.NoSpace);
+  used := 5; ASSERT(P.Acknowledge(a, used, 1) = P.NoSpace); ASSERT((used = 5) & (a[5] = 0) & (a[6] = 224));
+  used := 0; ASSERT(P.Acknowledge(a, used, 0) = P.InvalidRange); ASSERT(P.Acknowledge(a, used, 65536) = P.InvalidRange);
+  used := -1; ASSERT(P.Ping(a, used) = P.InvalidRange); used := 9; ASSERT(P.Ping(a, used) = P.InvalidRange);
+  ASSERT((used = 9) & (a[0] = 64))
+END Small;
+
+PROCEDURE Heads;
+VAR h: P.Head; used: INTEGER;
+
+  PROCEDURE Refuse(status: INTEGER);
+  BEGIN ASSERT(P.BeginPublish(out, used, long, h) = status); ASSERT(used = 0)
+  END Refuse;
+
+BEGIN
+  long[0] := ORD("a"); long[1] := ORD("+"); h.name.count := 1;
+  h.qos := 2; Refuse(P.Unsupported); h.qos := 3; Refuse(P.InvalidRange); h.qos := -1; Refuse(P.InvalidRange);
+  h.qos := 1; Refuse(P.InvalidRange); h.id := 65536; Refuse(P.InvalidRange);
+  h.qos := 0; h.id := 1; Refuse(P.InvalidRange); h.id := 0; h.repeated := TRUE; Refuse(P.InvalidRange);
+  h.repeated := FALSE; h.size := -1; Refuse(P.InvalidRange);
+  h.size := P.MaxPacket - 2; Refuse(P.TooLarge); h.size := 0;
+  h.name.count := 2; Refuse(P.Syntax); h.name.count := 0; Refuse(P.Syntax);
+  h.name.start := Full + 1; h.name.count := 1; Refuse(P.Syntax);
+  h.name.start := 1; h.id := 1; h.qos := 0; ASSERT(P.Subscribe(out, used, long, h) = P.Ok); used := 0;
+  h.qos := 2; ASSERT(P.Subscribe(out, used, long, h) = P.Unsupported); h.qos := 3; ASSERT(P.Subscribe(out, used, long, h) = P.InvalidRange);
+  h.qos := 1; h.id := 0; ASSERT(P.Subscribe(out, used, long, h) = P.InvalidRange); ASSERT(P.Unsubscribe(out, used, long, h) = P.InvalidRange);
+  h.id := 1; h.name.start := 0; h.name.count := 2; ASSERT(P.Subscribe(out, used, long, h) = P.Syntax);
+  ASSERT(P.Unsubscribe(out, used, long, h) = P.Syntax); ASSERT(used = 0);
+  h.name.count := 1; h.size := P.MaxPacket - 3; h.id := 0; h.qos := 0; ASSERT(P.BeginPublish(out, used, long, h) = P.Ok);
+  ASSERT((used = 8) & (out[1] = 255) & (out[4] = 127))
+END Heads;
+
+PROCEDURE Logins;
+VAR good, l: P.Login; used: INTEGER;
+
+  PROCEDURE Refuse(status: INTEGER);
+  BEGIN ASSERT(P.Connect(out, used, long, l) = status); ASSERT(used = 0); l := good
+  END Refuse;
+
+BEGIN
+  long[0] := ORD("a"); long[1] := 255; long[2] := ORD("#"); good.client.count := 1; l := good;
+  l.keepAliveSeconds := -1; Refuse(P.InvalidRange); l.keepAliveSeconds := 65536; Refuse(P.InvalidRange);
+  l.client.count := 0; Refuse(P.InvalidRange); l.client.count := -1; Refuse(P.InvalidRange); l.client.start := 1; Refuse(P.Syntax);
+  l.hasPassword := TRUE; Refuse(P.InvalidRange);
+  l.hasUser := TRUE; l.user.start := 1; l.user.count := 1; Refuse(P.Syntax);
+  l.client.count := Full + 1; Refuse(P.TooLarge);
+  l.hasWill := TRUE; Refuse(P.Syntax); l.hasWill := TRUE; l.willTopic.count := 1; l.willQoS := 2; Refuse(P.Unsupported);
+  l.hasWill := TRUE; l.willTopic.count := 1; l.willQoS := 3; Refuse(P.InvalidRange);
+  l.hasWill := TRUE; l.willTopic.start := 2; l.willTopic.count := 1; Refuse(P.Syntax);
+  l.hasWill := TRUE; l.willTopic.count := 1; l.willPayload.count := Full + 1; Refuse(P.TooLarge);
+  l.hasUser := TRUE; l.hasPassword := TRUE; l.password.start := Full; l.password.count := 2; Refuse(P.InvalidRange);
+  ASSERT(P.Connect(out, used, long, l) = P.Ok); ASSERT(used = 15)
+END Logins;
+
+(* The longest topic there is, through the writer and the reader, and one byte more. *)
+PROCEDURE Longest;
+VAR h: P.Head; rest: Bytes.Range; e: P.Event; used, i, n: INTEGER; short: ARRAY Full - 1 OF BYTE;
+BEGIN
+  FOR i := 0 TO Full DO long[i] := ORD("x") END;
+  h.name.count := Full; h.qos := 1; h.id := 65535; h.size := 0;
+  ASSERT(P.BeginPublish(out, used, long, h) = P.Ok); ASSERT(used <= P.MaxHead);
+  rest.count := used; P.Reset(reader);
+  ASSERT(P.Next(reader, out, rest, e) = P.Ok); ASSERT(e.first & e.last & (e.id = 65535) & (rest.count = 0));
+  ASSERT((P.Topic(reader, topic, n) = P.Ok) & (n = Full)); ASSERT(topic[Full - 1] = ORD("x"));
+  n := 5; ASSERT((P.Topic(reader, short, n) = P.NoSpace) & (n = 5) & (short[0] = 0));
+  h.name.count := Full + 1; ASSERT(P.BeginPublish(out, used, long, h) = P.Syntax);
+  used := 0; h.name.count := Full; ASSERT(P.Subscribe(out, used, long, h) = P.Ok); ASSERT(used = P.MaxHead);
+  h.name.count := Full + 1; ASSERT(~P.ValidFilter(long, h.name) & ~P.ValidTopic(long, h.name) & ~P.ValidText(long, h.name))
+END Longest;
+
+(* A fresh reader takes packets of any legal size, and ranges that are not in the array
+   do no harm. *)
+PROCEDURE Fresh;
+CONST Wire = "0\u{3}\0\u{1}a"::bytes;
+VAR r: P.Reader; e: P.Event; rest: Bytes.Range; n: INTEGER;
+BEGIN
+  ASSERT(P.Topic(r, topic, n) = P.InvalidRange);
+  rest.count := 6; ASSERT(P.Next(r, Wire, rest, e) = P.InvalidRange); ASSERT((rest.count = 6) & (e.kind = 0));
+  rest.count := -1; ASSERT(P.Next(r, Wire, rest, e) = P.InvalidRange);
+  rest.count := 4; ASSERT(P.Next(r, Wire, rest, e) = P.NeedMore); ASSERT(P.Topic(r, topic, n) = P.InvalidRange);
+  ASSERT(P.Finish(r) = P.Truncated);
+  ASSERT(P.SetLimit(r, -1) = P.InvalidRange); ASSERT(P.SetLimit(r, P.MaxPacket + 1) = P.InvalidRange);
+  rest.count := 1; ASSERT(P.Next(r, Wire, rest, e) = P.Ok); ASSERT(e.first & e.last & (e.kind = P.Publish));
+  ASSERT((P.Topic(r, topic, n) = P.Ok) & (n = 1) & (topic[0] = ORD("a")));
+  ASSERT(P.SetLimit(r, 0) = P.Ok); rest.start := 0; rest.count := 5; ASSERT(P.Next(r, Wire, rest, e) = P.TooLarge)
+END Fresh;
+
+(* Noise after a plausible beginning, in random pieces. The reader never traps, never
+   uses more than it was given, and always ends in the same way as when it gets all at once. *)
+PROCEDURE Noise;
+VAR s: Random.State; data: ARRAY 64 OF BYTE; r: P.Reader; e: P.Event; rest: Bytes.Range;
+    round, i, at, n, status, whole, place: INTEGER;
+BEGIN
+  Random.Seed(s, 20261226);
+  FOR round := 1 TO 60000 DO
+    FOR i := 0 TO 63 DO data[i] := Random.Next(s) MOD 256; IF ODD(Random.Next(s)) THEN data[i] := data[i] MOD 4 END END;
+    IF round MOD 4 # 0 THEN data[0] := 48 + Random.Next(s) MOD 4; data[1] := Random.Next(s) MOD 24; data[2] := 0 END;
+    IF round MOD 4 = 1 THEN data[0] := 144; data[1] := 3 + Random.Next(s) MOD 8 END;
+    P.Reset(r); rest.start := 0; rest.count := 64;
+    REPEAT whole := P.Next(r, data, rest, e) UNTIL whole # P.Ok;
+    place := P.Position(r); P.Reset(r); at := 0;
+    REPEAT
+      n := 1 + Random.Next(s) MOD 7; IF n > 64 - at THEN n := 64 - at END;
+      rest.start := at; rest.count := n; INC(at, n);
+      REPEAT status := P.Next(r, data, rest, e); ASSERT((rest.count >= 0) & (rest.start + rest.count = at))
+      UNTIL status # P.Ok
+    UNTIL (status # P.NeedMore) OR (at = 64);
+    ASSERT((status = whole) & (P.Position(r) = place))
+  END
+END Noise;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  Length; Small; Heads; Logins; Longest; Fresh; Noise; Cases.Run;
+  ASSERT((Check.readings > 1500) & (Check.writings = 136) & (Check.matchings = 1000) & (Check.matched > 200));
+  FOR i := P.TooLarge TO P.Unsupported DO ASSERT(Check.ends[i] >= 20) END
+RETURN 0
+END main;
+END Main.

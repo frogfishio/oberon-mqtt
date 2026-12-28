@@ -1,0 +1,468 @@
+(** An MQTT 3.1.1 client for QoS 0 and 1. Every call ends,
+    nothing happens between calls, and a QoS 1 message is not lost in silence. *)
+MODULE MQTT;
+IMPORT P := MQTT.Packet, Certificates := TLS.Certificates, Time, Text;
+
+CONST
+  (** It worked. Its value is 0. *)
+  Ok* = P.Ok;
+  (** An option or a number that makes no sense. Nothing was sent. *)
+  InvalidRange* = P.InvalidRange;
+  (** As many messages as maxKept allows are kept already. This one was not taken. *)
+  NoSpace* = P.NoSpace;
+  (** A message over its limit, which was not sent. Or the server went over a limit, and then the connection is over. *)
+  TooLarge* = P.TooLarge;
+  (** The server sent something that it may not send. The connection is over. *)
+  Corrupt* = P.Corrupt;
+  (** QoS 2, or a server without MQTT 3.1.1. *)
+  Unsupported* = P.Unsupported;
+  (** Not a valid topic, filter, client id or user. Nothing was sent. *)
+  Syntax* = P.Syntax;
+  (** From Receive: none arrived in that time. The connection is fine. *)
+  NoMessage* = 10;
+  (** The payload is not UTF-8. Use the payload itself. *)
+  NotText* = 12;
+  (** The server refused the login or the subscription. *)
+  Denied* = 14;
+  (** Neither a numeric address nor a host name, or no valid port. *)
+  InvalidAddress* = 17;
+  (** A password would cross the network unencrypted. It was not sent. *)
+  PlainText* = 18;
+  (** No server took the connection there, or the system could not try: it has no free port, for example, or allows no more open
+      files. *)
+  CannotOpen* = 19;
+  (** There was no answer before the deadline. The connection is over, and a QoS 1 message is kept for Reconnect. *)
+  Timeout* = 20;
+  (** The connection broke, now or earlier. See Reconnect. *)
+  Lost* = 21;
+  (** This client was never connected, or is closed. *)
+  Closed* = 22;
+  (** This variable already holds a connection. *)
+  Busy* = 23;
+  (** The system refused memory for a connection, or has no room for one more. *)
+  NoMemory* = 24;
+  (** The server does not want this client id. *)
+  BadClientId* = 25;
+  (** The server says that it cannot serve now. *)
+  Unavailable* = 26;
+  (** The name could not be looked up. Nothing was connected. *)
+  NoHost* = 27;
+  (** TLS failed, and nothing was sent through it. Explain says why: often the certificate, or your own authorities
+      could not be loaded. *)
+  NotSecure* = 28;
+
+  (* How sure delivery is. *)
+  (** QoS 0: sent once, and lost if the connection breaks. Its value is 0. *)
+  AtMostOnce* = P.AtMostOnce;
+  (** QoS 1: acknowledged by the server, and perhaps delivered again. Its value is 1. *)
+  AtLeastOnce* = P.AtLeastOnce;
+  (** For Options.longestMillis: no end. *)
+  Unlimited* = 9223372036854775807;
+
+  MostRate = 1000000000;   (* so that rate times time fits a number *)   (* LIMITS.md#sum-in-a-number *)
+
+TYPE
+  (** A message. A plain value: keep it, copy it, never close it.
+      qos: AtMostOnce or AtLeastOnce. retain: when sending, the server keeps it for those who subscribe later; when
+      received, it was kept and is not new. repeated: when received, it may have been delivered before. *)
+  Message* = RECORD
+    topic*: STRING; payload*: BYTES;
+    qos*: INTEGER;        (* AtMostOnce or AtLeastOnce *)
+    retain*: BOOLEAN;     (* sending: the server keeps it for later subscribers.
+                             received: it was kept, and is not new *)
+    repeated*: BOOLEAN    (* received: it may have been delivered before *)
+  END;
+
+  (** How to connect. Call Defaults first, and then change what you need.
+      clientId: if empty, the server makes one up. cleanSession: FALSE if the server is to keep subscriptions and
+      messages. keepAliveSeconds: 0 for none.
+      timeoutMillis: the time for each call; looking up the name, connecting and logging in are one. A longer message
+      goes on as long as leastRate, in bytes a second, leaves in each such time. Only what the call sends counts.
+      longestMillis: the call ends after this long, whatever moves. Receive has its own time.
+      nameServers: numeric addresses with spaces between; if empty, those of the system. user and password: no login if
+      both are empty. allowPlainPassword: send a password to another machine unencrypted.
+      tls: speak through TLS, to a server that proves its name. roots: whom to trust then. If you never touch it, those
+      whom the system trusts. For a server with a certificate of your own load the file of your authority straight into
+      it: Certificates.LoadFile(path, options.roots, at). If that fails, nobody is trusted and never the system's
+      instead: the call gives NotSecure, also if you did not look at the status of LoadFile. Do not load into another
+      variable and copy it only after success, for then the system's stay. roots without tls does nothing.
+      will: published by the server if this client vanishes; none if its topic is empty. maxPacketBytes: one message,
+      topic included, either way. maxWaiting and maxWaitingBytes: messages that arrived and were not yet received.
+      maxKept: messages published at QoS 1 and not acknowledged. *)
+  Options* = RECORD
+    clientId*: STRING;              (* empty: the server makes one up *)
+    cleanSession*: BOOLEAN;         (* FALSE: the server keeps subscriptions and messages *)
+    keepAliveSeconds*: INTEGER;     (* 0 for none *)
+    timeoutMillis*: INTEGER;        (* for each call; looking up the name, connecting and logging in are one.
+                                       A longer message goes on as long as leastRate leaves in each such time *)
+    leastRate*: INTEGER;            (* bytes a second, on average over the time above. Only what the call sends counts *)
+    longestMillis*: INTEGER;        (* the call ends after this long, whatever moves. Receive has its own time *)
+    nameServers*: STRING;           (* numeric addresses with spaces between; empty: those of the system *)
+    user*, password*: STRING;       (* no login if both are empty *)
+    allowPlainPassword*: BOOLEAN;   (* send a password to another machine unencrypted *)
+    tls*: BOOLEAN;                  (* speak through TLS, to a server that proves its name *)
+    roots*: Certificates.List;      (* whom to trust with tls; empty: whom the system trusts *)
+    will*: Message;                 (* published by the server if this client vanishes;
+                                       none if its topic is empty *)
+    maxPacketBytes*: INTEGER;       (* one message, topic included, either way *)
+    maxWaiting*, maxWaitingBytes*: INTEGER;   (* arrived and not yet received *)
+    maxKept*: INTEGER               (* published at QoS 1 and not acknowledged *)
+  END;
+
+  (** A connection. Copies are the same connection, and all see it closed. *)
+  Client* = RECORD id: INTEGER; reason: STRING END;
+
+  Handle = POINTER TO State;
+
+VAR links: Handle; lastId: INTEGER;
+
+(* Identities are never used twice, so a stale copy finds nothing. *)
+PROCEDURE Find(id: INTEGER): Handle;
+VAR s: Handle;
+BEGIN
+  s := links;
+  WHILE (s # NIL) & (s.id # id) DO s := s.next END
+RETURN s
+END Find;
+
+PROCEDURE Attach(s: Handle; VAR c: Client);
+BEGIN INC(lastId); s.id := lastId; s.next := links; links := s; c.id := s.id
+END Attach;
+
+PROCEDURE Detach(s: Handle);
+VAR p: Handle;
+BEGIN
+  IF links = s THEN links := s.next
+  ELSE
+    p := links;
+    WHILE p.next # s DO p := p.next END;
+    p.next := s.next
+  END;
+  Release(s)
+END Detach;
+
+(* ---- Connecting ---- *)
+
+(** A clean session with a client id from the server, no login, no will, 60 seconds
+    keep-alive, 5 seconds for each call, 64 MiB for a message and for all that wait,
+    10000 waiting messages, 1000 kept ones. *)
+PROCEDURE Defaults*(VAR options: Options);
+VAR blank: Options;
+BEGIN
+  options := blank; options.cleanSession := TRUE; options.keepAliveSeconds := 60;
+  options.timeoutMillis := 5000; options.leastRate := 1024; options.longestMillis := Unlimited; options.maxPacketBytes := 67108864;   (* LIMITS.md#usual-times *)
+  options.maxWaiting := 10000; options.maxWaitingBytes := 67108864; options.maxKept := 1000   (* LIMITS.md#usual-sizes *)
+END Defaults;
+
+PROCEDURE Within(value, low, high: INTEGER): BOOLEAN;
+RETURN (value >= low) & (value <= high)
+END Within;
+
+(* What concerns the protocol is checked when the CONNECT packet is made. *)
+PROCEDURE ValidOptions(o: Options): BOOLEAN;
+CONST Most = 2147483647;   (* LIMITS.md#sums-of-options *)
+RETURN Within(o.timeoutMillis, 1, Time.MaxWaitMillis) & Within(o.leastRate, 1, MostRate) & (o.longestMillis > 0) & Within(o.maxPacketBytes, 1, P.MaxPacket)
+     & Within(o.maxWaiting, 1, Most) & Within(o.maxWaitingBytes, o.maxPacketBytes, Most) & Within(o.maxKept, 1, Most)
+     & ((LEN(o.will.topic) > 0) OR (LEN(o.will.payload) = 0) & (o.will.qos = 0) & ~o.will.retain)
+END ValidOptions;
+
+(** Connect the way options say. address is a numeric IPv4 or IPv6 address or a
+    host name. The addresses of a name are tried in turn until one takes the connection.
+    Without TLS a password goes only to loopback addresses unless the options allow more, and
+    PlainText means that there is no such address. On failure c
+    stays as it was. On Ok whatever c held before is forgotten, kept messages too. *)
+PROCEDURE ConnectWith*(VAR c: Client; address: STRING; port: INTEGER; options: Options): INTEGER;
+VAR old, s: Handle; login: BYTES; status: INTEGER;
+BEGIN
+  old := Find(c.id); c.reason := "";
+  IF (old # NIL) & old.open THEN status := Busy
+  ELSIF ~ValidOptions(options) THEN status := InvalidRange
+  ELSIF (port < 1) OR (port > 65535) THEN status := InvalidAddress   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE status := Greeting(options, login)
+  END;
+  IF status = Ok THEN
+    NEW(s);
+    IF s = NIL THEN status := NoMemory
+    ELSE
+      s.options := options; s.address := address; s.port := port; status := Establish(s, login);
+      IF status = Ok THEN
+        IF old # NIL THEN Detach(old) END;
+        Attach(s, c)
+      ELSE c.reason := s.reason; Release(s)
+      END
+    END
+  END
+RETURN status
+END ConnectWith;
+
+(** Connect with the default options and this client id. An empty one lets the server
+    choose. A server ends the older connection of two with the same client id. *)
+PROCEDURE Connect*(VAR c: Client; address: STRING; port: INTEGER; clientId: STRING): INTEGER;
+VAR options: Options;
+BEGIN Defaults(options); options.clientId := clientId
+RETURN ConnectWith(c, address, port, options)
+END Connect;
+
+(** After the connection broke, connect again to the same address with the same options,
+    once and without waiting before it. A host name is looked up again. Then send every kept message again and wait
+    until all are acknowledged, so do not publish them again. If this fails, messages
+    without an acknowledgement stay kept, and Reconnect can be called again. Busy if
+    the connection is not broken. *)
+PROCEDURE Reconnect*(VAR c: Client): INTEGER;
+VAR s: Handle; login: BYTES; status: INTEGER;
+BEGIN
+  s := Find(c.id);
+  IF s = NIL THEN status := Closed
+  ELSIF s.open THEN status := Busy
+  ELSE
+    ASSERT(Greeting(s.options, login) = Ok); status := Establish(s, login);
+    IF status = Ok THEN
+      IF s.sessionPresent THEN Forget(s) END;
+      status := Resend(s)
+    END;
+    c.reason := s.reason
+  END
+RETURN status
+END Reconnect;
+
+(** Whether the server still had the session of this client id when the connection was
+    made. If not, there are no subscriptions: subscribe again. *)
+PROCEDURE SessionPresent*(c: Client): BOOLEAN;
+VAR s: Handle;
+BEGIN s := Find(c.id)
+RETURN (s # NIL) & s.sessionPresent
+END SessionPresent;
+
+(** FALSE after Close, and once a call has noticed that the connection is over. *)
+PROCEDURE Connected*(c: Client): BOOLEAN;
+VAR s: Handle;
+BEGIN s := Find(c.id)
+RETURN (s # NIL) & s.open
+END Connected;
+
+(** Say goodbye, so that the server does not publish the will, and close. Waits until
+    the server has closed too, but not over the timeout. Does nothing to a client that
+    is not connected, so it can be deferred before connecting. Kept messages are
+    dropped, and the last received one is not acknowledged. *)
+PROCEDURE Close*(VAR c: Client);
+VAR s: Handle; blank: Client;
+BEGIN
+  s := Find(c.id);
+  IF s # NIL THEN
+    IF s.open THEN Farewell(s) END;
+    Detach(s)
+  END;
+  c := blank
+END Close;
+
+(* ---- Publishing ---- *)
+
+(** Publish m, all of it as its fields say. At QoS 0, Ok means that it was handed to
+    the system. At QoS 1, Ok means that the server has acknowledged it. If instead the
+    connection is over, or was already, a QoS 1 message is kept for Reconnect. So Timeout
+    means: not known whether it arrived, it is kept and sent again. *)
+PROCEDURE Send*(VAR c: Client; m: Message): INTEGER;
+VAR s: Handle; status: INTEGER; data: BYTES;
+BEGIN
+  s := Find(c.id);
+  IF s = NIL THEN status := Closed
+  ELSIF m.qos = AtLeastOnce THEN
+    status := Sendable(s.options, m); IF status = Ok THEN status := Deliver(s, m) END
+  ELSE
+    status := Publication(s.options, m, 0, FALSE, data);
+    IF status = Ok THEN status := Transfer(s, data, WantSent, 0) END
+  END
+RETURN status
+END Send;
+
+(** Publish bytes. *)
+PROCEDURE PublishBytes*(VAR c: Client; topic: STRING; payload: BYTES; qos: INTEGER): INTEGER;
+VAR m: Message;
+BEGIN m.topic := topic; m.payload := payload; m.qos := qos
+RETURN Send(c, m)
+END PublishBytes;
+
+(** Publish text as UTF-8. *)
+PROCEDURE Publish*(VAR c: Client; topic, text: STRING; qos: INTEGER): INTEGER;
+RETURN PublishBytes(c, topic, Text.Encode(text), qos)
+END Publish;
+
+(** Publish text that the server also gives to everyone who subscribes later. An empty
+    text removes what it had for this topic. *)
+PROCEDURE PublishRetained*(VAR c: Client; topic, text: STRING; qos: INTEGER): INTEGER;
+VAR m: Message;
+BEGIN m.topic := topic; m.payload := Text.Encode(text); m.qos := qos; m.retain := TRUE
+RETURN Send(c, m)
+END PublishRetained;
+
+(** How many QoS 1 messages are kept because they were not acknowledged. Reconnect
+    sends them again. Always 0 while connected. *)
+PROCEDURE Unacknowledged*(c: Client): INTEGER;
+VAR s: Handle; n: INTEGER;
+BEGIN
+  s := Find(c.id); IF s # NIL THEN n := s.keptCount END
+RETURN n
+END Unacknowledged;
+
+(** How many of the kept messages may or may not have arrived. The others were never
+    sent whole and did not arrive. *)
+PROCEDURE Uncertain*(c: Client): INTEGER;
+VAR s: Handle; k: Item; n: INTEGER;
+BEGIN
+  s := Find(c.id);
+  IF s # NIL THEN
+    k := s.kept; WHILE k # NIL DO IF k.uncertain THEN INC(n) END; k := k.next END
+  END
+RETURN n
+END Uncertain;
+
+(* ---- Subscribing ---- *)
+
+(** Ask for all messages whose topic matches filter. granted is the QoS that the server
+    chose, at most qos. Denied if it refused; the connection goes on. *)
+PROCEDURE Subscribe*(VAR c: Client; filter: STRING; qos: INTEGER; VAR granted: INTEGER): INTEGER;
+VAR s: Handle; status, id: INTEGER; data: BYTES;
+BEGIN
+  s := Find(c.id);
+  IF s = NIL THEN status := Closed
+  ELSE
+    id := NextId(s); status := Subscription(filter, id, qos, TRUE, data);
+    IF status = Ok THEN status := Transfer(s, data, P.SubAck, id) END;
+    IF status = Ok THEN
+      IF s.code = P.Refused THEN status := Denied
+      ELSIF s.code > qos THEN status := Die(s, Corrupt)
+      ELSE granted := s.code
+      END
+    END
+  END
+RETURN status
+END Subscribe;
+
+(** End the subscription to exactly this filter. Messages that were on their way can
+    still come. Ok also if there was no such subscription. *)
+PROCEDURE Unsubscribe*(VAR c: Client; filter: STRING): INTEGER;
+VAR s: Handle; status, id: INTEGER; data: BYTES;
+BEGIN
+  s := Find(c.id);
+  IF s = NIL THEN status := Closed
+  ELSE
+    id := NextId(s); status := Subscription(filter, id, 0, FALSE, data);
+    IF status = Ok THEN status := Transfer(s, data, P.UnsubAck, id) END
+  END
+RETURN status
+END Unsubscribe;
+
+(* ---- Receiving ---- *)
+
+(** The next message, or NoMessage if none came within waitMillis. 0 does not wait.
+    Calling Receive again says that the message before is dealt with: only then is it
+    acknowledged. A program that stops before that gets it again, if the server keeps
+    its session. Messages that had arrived before the connection broke are given
+    first, and then Lost. m changes only on Ok. *)
+PROCEDURE Receive*(VAR c: Client; waitMillis: INTEGER; VAR m: Message): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(c.id);
+  IF s = NIL THEN status := Closed
+  ELSIF ~Within(waitMillis, 0, Time.MaxWaitMillis) THEN status := InvalidRange
+  ELSE
+    status := Ok;
+    IF s.open THEN
+      s.moved := 0; After(waitMillis, s.due); Approve(s); s.want := WantMessage; status := Pump(s);
+      IF status = Late THEN status := NoMessage
+      ELSIF status # Ok THEN status := Die(s, status)
+      END
+    ELSIF s.waiting = NIL THEN status := Lost
+    END;
+    IF status = Ok THEN Take(s, m) END
+  END
+RETURN status
+END Receive;
+
+(** Acknowledge the last received message now, not at the next Receive. For a program
+    that stops, or waits long, before it receives again. *)
+PROCEDURE Acknowledge*(VAR c: Client): INTEGER;
+VAR s: Handle; status: INTEGER; none: BYTES;
+BEGIN
+  s := Find(c.id);
+  IF s = NIL THEN status := Closed
+  ELSIF ~s.open THEN status := Lost
+  ELSE Approve(s); status := Transfer(s, none, WantSent, 0)
+  END
+RETURN status
+END Acknowledge;
+
+(** Keep the connection alive during long work, without waiting and without receiving
+    or acknowledging anything. Every other call does this too. *)
+PROCEDURE KeepAlive*(VAR c: Client): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(c.id);
+  IF s = NIL THEN status := Closed
+  ELSIF ~s.open THEN status := Lost
+  ELSE
+    status := Look(s);
+    IF status = Ok THEN Beat(s); Drain(s) ELSE status := Die(s, status) END
+  END
+RETURN status
+END KeepAlive;
+
+(** The payload as text. *)
+PROCEDURE AsText*(m: Message; VAR text: STRING): INTEGER;
+VAR status, at: INTEGER;
+BEGIN
+  IF Text.Decode(m.payload, text, at) = 0 THEN status := Ok ELSE status := NotText END
+RETURN status
+END AsText;
+
+(** Whether a subscription to filter gets what is published to topic: + stands for one
+    level, # at the end for any number of levels, and neither matches a first level
+    that starts with $. FALSE if filter or topic is not valid. *)
+PROCEDURE Matches*(filter, topic: STRING): BOOLEAN;
+VAR f, t: ARRAY P.MaxText OF BYTE; inF, inT: Range;
+RETURN Load(Text.Encode(filter), f, inF) & Load(Text.Encode(topic), t, inT) & P.Matches(f, inF, t, inT)
+END Matches;
+
+(* ---- Explaining ---- *)
+
+(** One plain sentence about a status, of this module or of MQTT.Packet. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "It worked."
+  | InvalidRange: s := "An option or number is outside its range."
+  | NoSpace: s := "There is no room for more."
+  | TooLarge: s := "A message, or all that wait, are over a limit."
+  | Corrupt: s := "The server broke the rules of MQTT."
+  | Unsupported: s := "This client or the server does not support that."
+  | Syntax: s := "The topic, filter or name is not valid."
+  | NoMessage: s := "No message arrived in this time."
+  | NotText: s := "The payload is not UTF-8 text."
+  | Denied: s := "The server refused access."
+  | InvalidAddress: s := "The address or the port is not valid."
+  | PlainText: s := "The password would be sent unencrypted."
+  | CannotOpen: s := "No server took the connection, or the system could not try."
+  | Timeout: s := "The server did not answer in time."
+  | Lost: s := "The connection to the server is lost."
+  | Closed: s := "The client is not connected."
+  | Busy: s := "This variable already holds a connection."
+  | NoMemory: s := "There is not enough memory, or the system has no room for one more connection."
+  | NoHost: s := "The host name could not be looked up."
+  | NotSecure: s := "The connection to the server could not be protected."
+  | BadClientId: s := "The server does not accept this client id."
+  | Unavailable: s := "The server is not available now."
+  | P.NeedMore: s := "More input is needed."
+  | P.Truncated: s := "The input ended inside a packet."
+  ELSE s := "This is not an MQTT status."
+  END
+RETURN s
+END Describe;
+
+(** Describe, and after NotSecure why, if c was the client of that call. *)
+PROCEDURE Explain*(c: Client; status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN s := Describe(status); IF (status = NotSecure) & (LEN(c.reason) > 0) THEN s := s + " " + c.reason END
+RETURN s
+END Explain;
+END MQTT.

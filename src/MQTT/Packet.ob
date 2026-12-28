@@ -1,0 +1,609 @@
+(** The packets of MQTT 3.1.1, seen from a client, without a heap: an incremental
+    reader for what a server sends and a writer for what a client sends. It does no
+    input or output, so it works over any stream. The numbers in brackets are those
+    of the OASIS standard of 29 October 2014. *)
+MODULE MQTT.Packet;
+IMPORT Bytes, U := Text.UTF8;
+
+CONST
+  (** An event is there, or the packet was written. *)
+  Ok* = 0;
+  (** Every byte was used and there is no event yet. Call again with the bytes that follow. *)
+  NeedMore* = 1;
+  (** A range, a number or a limit that makes no sense. *)
+  InvalidRange* = 2;
+  (** The output does not fit. Nothing was written. *)
+  NoSpace* = 3;
+  (** Over a limit. *)
+  TooLarge* = 4;
+  (** The input ended inside a packet. *)
+  Truncated* = 5;
+  (** A server may not send this. *)
+  Corrupt* = 6;
+  (** QoS 2. *)
+  Unsupported* = 7;
+  (** Not a valid text, topic or filter. *)
+  Syntax* = 8;
+
+  (* The packets a server sends, with their numbers in the protocol. *)
+  (** A kind of event: the answer to a CONNECT. Event.code says whether it was accepted. *)
+  ConnAck* = 2;
+  (** A kind of event: a message, or a piece of its payload. *)
+  Publish* = 3;
+  (** A kind of event: the message with Event.id was acknowledged. *)
+  PubAck* = 4;
+  (** A kind of event: the answer to a SUBSCRIBE, with a code for each filter. *)
+  SubAck* = 9;
+  (** A kind of event: the answer to an UNSUBSCRIBE. *)
+  UnsubAck* = 11;
+  (** A kind of event: the answer to a PINGREQ. *)
+  PingResp* = 13;
+  (** QoS 0. *)
+  AtMostOnce* = 0;
+  (** QoS 1. *)
+  AtLeastOnce* = 1;
+  (** The code in a SubAck for a filter that the server refused. *)
+  Refused* = 128;
+  (** The most bytes of a topic, a filter or any other text. *)
+  MaxText* = 65535;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The most bytes of a packet after its fixed header. *)
+  MaxPacket* = 268435455;   (* LIMITS.md#fixed-by-the-standard *)
+  (** Room for whatever BeginPublish, Subscribe or Unsubscribe appends. *)
+  MaxHead* = MaxText + 9;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The most seconds of keep-alive that a CONNECT can ask for. *)
+  MaxKeepAlive* = 65535;   (* LIMITS.md#fixed-by-the-standard *)
+
+  (* Where the reader stands. *)
+  AtType = 0;
+  AtLength = 1;
+  AtShort = 2;
+  AtTopicSize = 3;
+  AtTopic = 4;
+  AtId = 5;
+  AtBody = 6;
+
+  Slash = 47;
+  Plus = 43;
+  Hash = 35;
+  Dollar = 36;
+
+TYPE
+  (** One packet, or one piece of a packet with a body.
+      kind: ConnAck, Publish, PubAck, SubAck, UnsubAck or PingResp. first and last: the packet begins, or ends, with
+      this event. id: the packet identifier, or 0 if the packet has none. qos, repeated and retain: of a Publish. code
+      and sessionPresent: of a ConnAck, where code 0 is accepted and 1 to 5 are refused. size: bytes of the whole body,
+      which is a payload or the codes of a SubAck. part: the bytes of this piece of the body, in the src of this call. *)
+  Event* = RECORD
+    kind*: INTEGER;             (* ConnAck, Publish, PubAck, SubAck, UnsubAck or PingResp *)
+    first*, last*: BOOLEAN;     (* the packet begins, or ends, with this event *)
+    id*: INTEGER;               (* the packet identifier, or 0 if the packet has none *)
+    qos*: INTEGER; repeated*, retain*: BOOLEAN;   (* Publish *)
+    code*: INTEGER; sessionPresent*: BOOLEAN;     (* ConnAck: 0 is accepted, 1 to 5 refused *)
+    size*: INTEGER;             (* bytes of the whole body: a payload, or the codes of a SubAck *)
+    part*: Bytes.Range          (* the bytes of this piece of the body, in the src of this call *)
+  END;
+
+  (** A fresh Reader is ready and accepts packets of any legal size. *)
+  Reader* = RECORD
+    max: INTEGER; limited: BOOLEAN;
+    state, offset, failure: INTEGER;
+    left, shift, value, have, topicSize: INTEGER;
+    e: Event;                            (* what is known about the current packet *)
+    topic: ARRAY MaxText OF BYTE
+  END;
+
+  (** What to connect with. The ranges name bytes of one array. keepAliveSeconds is 0 for none. *)
+  Login* = RECORD
+    client*: Bytes.Range;
+    cleanSession*, hasWill*, hasUser*, hasPassword*: BOOLEAN;
+    keepAliveSeconds*: INTEGER;          (* 0 for none *)
+    willTopic*, willPayload*: Bytes.Range; willQoS*: INTEGER; willRetain*: BOOLEAN;
+    user*, password*: Bytes.Range
+  END;
+
+  (** The head of a packet to write.
+      name: the topic or the filter. id: 1 to 65535, and 0 to publish at QoS 0. repeated, retain and size, the bytes of
+      the payload, are for publishing only. *)
+  Head* = RECORD
+    name*: Bytes.Range;                  (* the topic or the filter *)
+    id*: INTEGER;                        (* 1 to 65535, and 0 to publish at QoS 0 *)
+    qos*: INTEGER;
+    repeated*, retain*: BOOLEAN;         (* publishing only *)
+    size*: INTEGER                       (* publishing only: bytes of the payload *)
+  END;
+
+(* ---- Texts, topics and filters ---- *)
+
+(** At most 65535 bytes of UTF-8 without U+0000 [1.5.3]. It can be empty. *)
+PROCEDURE ValidText*(src: ARRAY OF BYTE; part: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN; i, at: INTEGER;
+BEGIN
+  ok := Bytes.ValidRange(LEN(src), part.start, part.count) & (part.count <= MaxText);
+  IF ok THEN ok := U.Validate(src, part, at) = U.Ok END;
+  i := 0;
+  WHILE ok & (i < part.count) DO ok := src[part.start + i] # 0; INC(i) END
+RETURN ok
+END ValidText;
+
+(** A name to publish to: not empty, and without wildcards [4.7]. *)
+PROCEDURE ValidTopic*(src: ARRAY OF BYTE; part: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN; i, c: INTEGER;
+BEGIN
+  ok := (part.count > 0) & ValidText(src, part); i := 0;
+  WHILE ok & (i < part.count) DO
+    c := src[part.start + i]; ok := (c # Plus) & (c # Hash); INC(i)
+  END
+RETURN ok
+END ValidTopic;
+
+(** What to subscribe to: + is a whole level, and # is the whole last level [4.7.1]. *)
+PROCEDURE ValidFilter*(src: ARRAY OF BYTE; part: Bytes.Range): BOOLEAN;
+VAR ok, begins, ends: BOOLEAN; i, last, c: INTEGER;
+BEGIN
+  ok := (part.count > 0) & ValidText(src, part); i := part.start; last := part.start + part.count - 1;
+  WHILE ok & (i <= last) DO
+    c := src[i];
+    IF (c = Plus) OR (c = Hash) THEN
+      begins := (i = part.start) OR (src[i - 1] = Slash);
+      ends := (i = last) OR (c = Plus) & (src[i + 1] = Slash);
+      ok := begins & ends
+    END;
+    INC(i)
+  END
+RETURN ok
+END ValidFilter;
+
+(** Whether a subscription to filter gets what is published to topic. FALSE if either
+    is not valid. A topic that starts with $ is not matched by a filter that starts
+    with a wildcard [4.7.2]. *)
+PROCEDURE Matches*(filters: ARRAY OF BYTE; filter: Bytes.Range;
+                   topics: ARRAY OF BYTE; topic: Bytes.Range): BOOLEAN;
+VAR ok, done: BOOLEAN; i, j, fEnd, tEnd, c: INTEGER;
+BEGIN
+  ok := ValidFilter(filters, filter) & ValidTopic(topics, topic);
+  IF ok THEN
+    i := filter.start; fEnd := i + filter.count; j := topic.start; tEnd := j + topic.count;
+    c := filters[i]; ok := (topics[j] # Dollar) OR (c # Plus) & (c # Hash)
+  END;
+  (* Each round compares one level. *)
+  WHILE ok & ~done DO
+    c := Slash; IF i < fEnd THEN c := filters[i] END;
+    IF c = Hash THEN done := TRUE
+    ELSE
+      IF c = Plus THEN
+        INC(i); WHILE (j < tEnd) & (topics[j] # Slash) DO INC(j) END
+      ELSE
+        WHILE (i < fEnd) & (j < tEnd) & (filters[i] # Slash) & (filters[i] = topics[j]) DO INC(i); INC(j) END;
+        ok := ((i = fEnd) OR (filters[i] = Slash)) & ((j = tEnd) OR (topics[j] = Slash))
+      END;
+      IF ok THEN
+        IF i = fEnd THEN ok := j = tEnd; done := TRUE
+        ELSIF j = tEnd THEN
+          (* sport/# also matches sport. *)
+          ok := (i + 2 = fEnd) & (filters[i + 1] = Hash); done := TRUE
+        ELSE INC(i); INC(j)
+        END
+      END
+    END
+  END
+RETURN ok
+END Matches;
+
+(* ---- Reading ---- *)
+
+(** Start again at the beginning of a packet. The limit stays. *)
+PROCEDURE Reset*(VAR r: Reader);
+BEGIN r.state := AtType; r.offset := 0; r.failure := Ok
+END Reset;
+
+(** Accept at most max bytes in a packet, its fixed header of two to five bytes not
+    counted, and Reset. InvalidRange changes nothing. *)
+PROCEDURE SetLimit*(VAR r: Reader; max: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (max < 0) OR (max > MaxPacket) THEN status := InvalidRange
+  ELSE r.max := max; r.limited := TRUE; Reset(r); status := Ok
+  END
+RETURN status
+END SetLimit;
+
+(* The first byte: a type that a server sends, with the flags it must have [2.2.2]. *)
+PROCEDURE Start(VAR r: Reader; c: INTEGER): INTEGER;
+VAR status, flags: INTEGER; blank: Event;
+BEGIN
+  r.e := blank; r.e.kind := c DIV 16; flags := c MOD 16; status := Corrupt;
+  CASE r.e.kind OF
+    Publish:
+      r.e.retain := ODD(flags); r.e.qos := flags DIV 2 MOD 4; r.e.repeated := flags >= 8;   (* LIMITS.md#fixed-by-the-standard *)
+      IF r.e.qos = 2 THEN status := Unsupported
+      ELSIF (r.e.qos < 2) & ((r.e.qos = 1) OR ~r.e.repeated) THEN status := NeedMore   (* LIMITS.md#fixed-by-the-standard *)
+      END
+  | ConnAck, PubAck, SubAck, UnsubAck, PingResp: IF flags = 0 THEN status := NeedMore END
+  | 5, 7: IF flags = 0 THEN status := Unsupported END    (* PUBREC, PUBCOMP *)
+  | 6: IF flags = 2 THEN status := Unsupported END       (* PUBREL *)
+  ELSE
+  END;
+  r.left := 0; r.shift := 1; r.have := 0; r.value := 0; r.state := AtLength
+RETURN status
+END Start;
+
+(* The length is known. It must suit the type, and be within the limit. *)
+PROCEDURE Sized(VAR r: Reader; VAR e: Event): INTEGER;
+VAR ok: BOOLEAN; status: INTEGER;
+BEGIN
+  CASE r.e.kind OF
+    ConnAck, PubAck, UnsubAck: ok := r.left = 2; r.state := AtShort
+  | SubAck: ok := r.left >= 3; r.state := AtShort   (* LIMITS.md#fixed-by-the-standard *)
+  | PingResp: ok := r.left = 0; r.state := AtType
+  | Publish: ok := r.left >= 3 + 2 * r.e.qos; r.state := AtTopicSize
+  END;
+  IF ~ok THEN status := Corrupt
+  ELSIF r.left > r.max THEN status := TooLarge
+  ELSIF r.e.kind = PingResp THEN e := r.e; e.first := TRUE; e.last := TRUE; status := Ok
+  ELSE status := NeedMore
+  END
+RETURN status
+END Sized;
+
+(* Seven bits in each byte, the lowest first, in at most four bytes [2.2.3]. *)
+PROCEDURE Length(VAR r: Reader; c: INTEGER; VAR e: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  INC(r.left, c MOD 128 * r.shift); INC(r.have);
+  IF c < 128 THEN r.have := 0; status := Sized(r, e)
+  ELSIF r.have = 4 THEN status := Corrupt
+  ELSE r.shift := r.shift * 128; status := NeedMore
+  END
+RETURN status
+END Length;
+
+(* Everything before the body is there. *)
+PROCEDURE Headed(VAR r: Reader; VAR e: Event);
+BEGIN
+  r.e.size := r.left; e := r.e; e.first := TRUE; e.last := r.left = 0;
+  IF e.last THEN r.state := AtType ELSE r.state := AtBody END
+END Headed;
+
+(* The two bytes that ConnAck consists of, and that the others start with. *)
+PROCEDURE Short(VAR r: Reader; c: INTEGER; VAR e: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := NeedMore; DEC(r.left); INC(r.have);
+  IF r.e.kind = ConnAck THEN
+    IF r.have = 1 THEN
+      r.e.sessionPresent := c = 1; IF c > 1 THEN status := Corrupt END
+    ELSIF (c > 5) OR (c > 0) & r.e.sessionPresent THEN status := Corrupt
+    ELSE r.e.code := c; Headed(r, e); status := Ok
+    END
+  ELSIF r.have = 1 THEN r.value := c
+  ELSE
+    r.e.id := r.value * 256 + c;
+    IF r.e.id = 0 THEN status := Corrupt ELSE Headed(r, e); status := Ok END
+  END
+RETURN status
+END Short;
+
+PROCEDURE TopicSize(VAR r: Reader; c: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := NeedMore; DEC(r.left); INC(r.have);
+  IF r.have = 1 THEN r.value := c
+  ELSE
+    r.topicSize := r.value * 256 + c; r.have := 0; r.state := AtTopic;
+    IF (r.topicSize = 0) OR (r.topicSize > r.left - 2 * r.e.qos) THEN status := Corrupt END   (* LIMITS.md#fixed-by-the-standard *)
+  END
+RETURN status
+END TopicSize;
+
+PROCEDURE TopicByte(VAR r: Reader; c: INTEGER; VAR e: Event): INTEGER;
+VAR status: INTEGER; whole: Bytes.Range;
+BEGIN
+  status := NeedMore; r.topic[r.have] := c; INC(r.have); DEC(r.left);
+  IF r.have = r.topicSize THEN
+    whole.count := r.topicSize; r.have := 0;
+    IF ~ValidTopic(r.topic, whole) THEN status := Corrupt
+    ELSIF r.e.qos = 0 THEN Headed(r, e); status := Ok
+    ELSE r.state := AtId
+    END
+  END
+RETURN status
+END TopicByte;
+
+(* The codes of a SubAck are 0, 1, 2 and 128 [3.9.3]. Good codes before a bad one are
+   still given, so that the events do not depend on how the input was cut. *)
+PROCEDURE Body(VAR r: Reader; src: ARRAY OF BYTE; VAR rest: Bytes.Range; VAR e: Event): INTEGER;
+VAR most, count, status: INTEGER;
+
+  PROCEDURE Good(c: INTEGER): BOOLEAN;
+  RETURN (c <= 2) OR (c = Refused)
+  END Good;
+
+BEGIN
+  most := r.left; IF most > rest.count THEN most := rest.count END; count := most;
+  IF r.e.kind = SubAck THEN
+    count := 0; WHILE (count < most) & Good(src[rest.start + count]) DO INC(count) END
+  END;
+  IF count = 0 THEN status := Corrupt
+  ELSE
+    e := r.e; e.part.start := rest.start; e.part.count := count; status := Ok;
+    DEC(r.left, count); e.last := r.left = 0; IF e.last THEN r.state := AtType END;
+    INC(rest.start, count); DEC(rest.count, count); INC(r.offset, count)
+  END
+RETURN status
+END Body;
+
+(** Take the next event from the bytes of src that rest names, and move rest past what
+    was used. Ok gives an event. NeedMore means that rest is empty: call again with the
+    bytes that follow. A Publish gives one event with first set as soon as its head is
+    complete and checked, before any of its payload, and then the payload in as many
+    pieces as it arrives in. A SubAck gives its codes in the same way.
+    After any other status event is unchanged and rest starts at the byte where the
+    fault was noticed. That failure is final: Next repeats it until Reset. *)
+PROCEDURE Next*(VAR r: Reader; src: ARRAY OF BYTE; VAR rest: Bytes.Range; VAR event: Event): INTEGER;
+VAR status, c: INTEGER;
+BEGIN
+  IF ~r.limited THEN r.max := MaxPacket; r.limited := TRUE END;
+  IF r.failure # Ok THEN status := r.failure
+  ELSIF ~Bytes.ValidRange(LEN(src), rest.start, rest.count) THEN status := InvalidRange
+  ELSE
+    status := NeedMore;
+    WHILE (status = NeedMore) & (rest.count > 0) DO
+      IF r.state = AtBody THEN status := Body(r, src, rest, event)
+      ELSE
+        c := src[rest.start];
+        CASE r.state OF
+          AtType: status := Start(r, c)
+        | AtLength: status := Length(r, c, event)
+        | AtShort, AtId: status := Short(r, c, event)
+        | AtTopicSize: status := TopicSize(r, c)
+        | AtTopic: status := TopicByte(r, c, event)
+        END;
+        IF (status = Ok) OR (status = NeedMore) THEN INC(rest.start); DEC(rest.count); INC(r.offset) END
+      END
+    END;
+    IF (status # Ok) & (status # NeedMore) THEN r.failure := status END
+  END
+RETURN status
+END Next;
+
+(** The topic of the Publish whose events are being read, valid until the next packet
+    begins. InvalidRange before the first one, NoSpace if dst is too small. *)
+PROCEDURE Topic*(r: Reader; VAR dst: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (r.e.kind # Publish) OR (r.state # AtBody) & (r.state # AtType) THEN status := InvalidRange
+  ELSIF r.topicSize > LEN(dst) THEN status := NoSpace
+  ELSE ASSERT(Bytes.Copy(r.topic, 0, r.topicSize, dst, 0)); count := r.topicSize; status := Ok
+  END
+RETURN status
+END Topic;
+
+(** The input has ended. Ok between packets, Truncated inside one, or the failure that
+    Next reported. *)
+PROCEDURE Finish*(r: Reader): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := r.failure;
+  IF (status = Ok) & (r.state # AtType) THEN status := Truncated END
+RETURN status
+END Finish;
+
+(** How many bytes were used since Reset. After a failure, the offset of the byte where
+    it was noticed. *)
+PROCEDURE Position*(r: Reader): INTEGER;
+RETURN r.offset
+END Position;
+
+(* ---- Writing ---- *)
+
+(* Whether need more bytes fit after the first used ones. *)
+PROCEDURE Room(size, used, need: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (used < 0) OR (used > size) THEN status := InvalidRange
+  ELSIF need > size - used THEN status := NoSpace
+  ELSE status := Ok
+  END
+RETURN status
+END Room;
+
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: INTEGER);
+BEGIN dst[used] := value; INC(used)
+END Put;
+
+PROCEDURE Put2(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: INTEGER);
+BEGIN Put(dst, used, value DIV 256); Put(dst, used, value MOD 256)
+END Put2;
+
+(* Bytes of the fixed header of a packet that has length bytes after it. *)
+PROCEDURE FixedSize(length: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF length < 128 THEN n := 2 ELSIF length < 16384 THEN n := 3 ELSIF length < 2097152 THEN n := 4 ELSE n := 5 END
+RETURN n
+END FixedSize;
+
+PROCEDURE Fixed(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; first, length: INTEGER);
+VAR rest: INTEGER;
+BEGIN
+  Put(dst, used, first); rest := length;
+  WHILE rest >= 128 DO Put(dst, used, 128 + rest MOD 128); rest := rest DIV 128 END;   (* LIMITS.md#fixed-by-the-standard *)
+  Put(dst, used, rest)
+END Fixed;
+
+(** Append a text or other data with its length before it, as the fields of a CONNECT
+    are written. dst and src must be different arrays. *)
+PROCEDURE Field*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSIF part.count > MaxText THEN status := TooLarge
+  ELSE status := Room(LEN(dst), used, part.count + 2)
+  END;
+  IF status = Ok THEN
+    Put2(dst, used, part.count);
+    ASSERT(Bytes.Copy(src, part.start, part.count, dst, used)); INC(used, part.count)
+  END
+RETURN status
+END Field;
+
+PROCEDURE CheckLogin(login: Login): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF (login.keepAliveSeconds < 0) OR (login.keepAliveSeconds > MaxKeepAlive)
+     OR (login.client.count < 0) OR (login.willTopic.count < 0) OR (login.willPayload.count < 0)
+     OR (login.user.count < 0) OR (login.password.count < 0)
+     OR (login.client.count = 0) & ~login.cleanSession       (* [3.1.3-7] *)
+     OR login.hasPassword & ~login.hasUser                   (* [3.1.2-22] *)
+     OR login.hasWill & ((login.willQoS < 0) OR (login.willQoS > 2)) THEN status := InvalidRange   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF (login.client.count > MaxText) OR login.hasUser & (login.user.count > MaxText)
+     OR login.hasPassword & (login.password.count > MaxText)
+     OR login.hasWill & ((login.willTopic.count > MaxText) OR (login.willPayload.count > MaxText)) THEN
+    status := TooLarge
+  ELSIF login.hasWill & (login.willQoS = 2) THEN status := Unsupported
+  ELSIF login.hasWill & (login.willTopic.count = 0) THEN status := Syntax
+  END
+RETURN status
+END CheckLogin;
+
+(** Append the start of a CONNECT. Only the counts of the ranges are used. These fields
+    must follow, each written like Field does, and those that login has not are left
+    out: client, willTopic, willPayload, user, password. *)
+PROCEDURE BeginConnect*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; login: Login): INTEGER;
+VAR status, length, flags: INTEGER;
+BEGIN
+  status := CheckLogin(login);
+  IF status = Ok THEN
+    length := 12 + login.client.count; flags := 0;
+    IF login.cleanSession THEN INC(flags, 2) END;
+    IF login.hasWill THEN
+      INC(length, 4 + login.willTopic.count + login.willPayload.count);
+      INC(flags, 4 + 8 * login.willQoS); IF login.willRetain THEN INC(flags, 32) END
+    END;
+    IF login.hasPassword THEN INC(length, 2 + login.password.count); INC(flags, 64) END;
+    IF login.hasUser THEN INC(length, 2 + login.user.count); INC(flags, 128) END;
+    status := Room(LEN(dst), used, FixedSize(length) + 10)
+  END;
+  IF status = Ok THEN
+    Fixed(dst, used, 16, length); Put2(dst, used, 4);
+    Put(dst, used, 77); Put(dst, used, 81); Put(dst, used, 84); Put(dst, used, 84);   (* MQTT *)
+    Put(dst, used, 4); Put(dst, used, flags); Put2(dst, used, login.keepAliveSeconds)
+  END
+RETURN status
+END BeginConnect;
+
+(** Append a whole CONNECT, whose texts are in src. A failure leaves used unchanged. *)
+PROCEDURE Connect*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; login: Login): INTEGER;
+VAR status, end: INTEGER;
+
+  PROCEDURE Append(there: BOOLEAN; part: Bytes.Range);
+  BEGIN IF there & (status = Ok) THEN status := Field(dst, end, src, part) END
+  END Append;
+
+BEGIN
+  end := used; status := CheckLogin(login);
+  IF (status = Ok) & (~ValidText(src, login.client) OR login.hasUser & ~ValidText(src, login.user)
+     OR login.hasWill & ~ValidTopic(src, login.willTopic)) THEN status := Syntax END;
+  IF status = Ok THEN status := BeginConnect(dst, end, login) END;
+  Append(TRUE, login.client);
+  Append(login.hasWill, login.willTopic); Append(login.hasWill, login.willPayload);
+  Append(login.hasUser, login.user); Append(login.hasPassword, login.password);
+  IF status = Ok THEN used := end END
+RETURN status
+END Connect;
+
+(* QoS 0 or 1. *)
+PROCEDURE CheckQoS(qos: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF qos = 2 THEN status := Unsupported ELSIF (qos < 0) OR (qos > 2) THEN status := InvalidRange ELSE status := Ok END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN status
+END CheckQoS;
+
+PROCEDURE ValidId(id: INTEGER): BOOLEAN;
+RETURN (id > 0) & (id <= 65535)   (* LIMITS.md#fixed-by-the-standard *)
+END ValidId;
+
+(** Append the start of a PUBLISH. The caller sends the head.size bytes of the payload
+    after it. The topic is in src. *)
+PROCEDURE BeginPublish*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; head: Head): INTEGER;
+VAR status, own, first: INTEGER;
+BEGIN
+  status := CheckQoS(head.qos);
+  IF status = Ok THEN
+    own := 2 + head.name.count + 2 * head.qos;
+    IF (head.size < 0) OR (head.qos = 0) & ((head.id # 0) OR head.repeated)
+       OR (head.qos = 1) & ~ValidId(head.id) THEN status := InvalidRange
+    ELSIF ~ValidTopic(src, head.name) THEN status := Syntax
+    ELSIF head.size > MaxPacket - own THEN status := TooLarge
+    ELSE status := Room(LEN(dst), used, FixedSize(own + head.size) + own)
+    END
+  END;
+  IF status = Ok THEN
+    first := 48 + 2 * head.qos;
+    IF head.repeated THEN INC(first, 8) END;
+    IF head.retain THEN INC(first) END;
+    Fixed(dst, used, first, own + head.size); ASSERT(Field(dst, used, src, head.name) = Ok);
+    IF head.qos = 1 THEN Put2(dst, used, head.id) END
+  END
+RETURN status
+END BeginPublish;
+
+(* A packet with an identifier and one filter, and for tail 1 the QoS after it. *)
+PROCEDURE Filter(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; head: Head; first, tail: INTEGER): INTEGER;
+VAR status, length: INTEGER;
+BEGIN
+  length := 4 + head.name.count + tail;
+  IF ~ValidId(head.id) THEN status := InvalidRange
+  ELSIF ~ValidFilter(src, head.name) THEN status := Syntax
+  ELSE status := Room(LEN(dst), used, FixedSize(length) + length)
+  END;
+  IF status = Ok THEN
+    Fixed(dst, used, first, length); Put2(dst, used, head.id); ASSERT(Field(dst, used, src, head.name) = Ok);
+    IF tail = 1 THEN Put(dst, used, head.qos) END
+  END
+RETURN status
+END Filter;
+
+(** Append a SUBSCRIBE for one filter, which is in src. *)
+PROCEDURE Subscribe*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; head: Head): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := CheckQoS(head.qos);
+  IF status = Ok THEN status := Filter(dst, used, src, head, 130, 1) END
+RETURN status
+END Subscribe;
+
+(** Append an UNSUBSCRIBE for one filter, which is in src. *)
+PROCEDURE Unsubscribe*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; head: Head): INTEGER;
+RETURN Filter(dst, used, src, head, 162, 0)
+END Unsubscribe;
+
+(** Append a PUBACK for the message that came with id. *)
+PROCEDURE Acknowledge*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; id: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~ValidId(id) THEN status := InvalidRange ELSE status := Room(LEN(dst), used, 4) END;
+  IF status = Ok THEN Fixed(dst, used, 64, 2); Put2(dst, used, id) END
+RETURN status
+END Acknowledge;
+
+PROCEDURE Empty(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; first: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Room(LEN(dst), used, 2);
+  IF status = Ok THEN Fixed(dst, used, first, 0) END
+RETURN status
+END Empty;
+
+(** Append a PINGREQ. *)
+PROCEDURE Ping*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+RETURN Empty(dst, used, 192)
+END Ping;
+
+(** Append a DISCONNECT. *)
+PROCEDURE Disconnect*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+RETURN Empty(dst, used, 224)
+END Disconnect;
+END MQTT.Packet.

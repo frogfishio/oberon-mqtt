@@ -1,0 +1,195 @@
+MODULE Check;
+(* MQTT.Packet against a second reader and writer, with the input cut in every way. *)
+IMPORT O := Oracle, M := Maker, P := MQTT.Packet, Bytes, Buf, Fmt := IO.Fmt;
+
+CONST Size = O.Size;
+
+TYPE Block = O.Block;
+
+VAR reader: P.Reader; limit: INTEGER; readings*, writings*, matchings*, matched*: INTEGER;
+    ends*: ARRAY 8 OF INTEGER;    (* how many inputs ended with each status *)
+    texts: Block; end: INTEGER;   (* what the calls refer to *)
+
+PROCEDURE SetLimit*(max: INTEGER);
+BEGIN limit := max
+END SetLimit;
+
+PROCEDURE Put(VAR out: Block; VAR used: INTEGER; c: INTEGER);
+BEGIN ASSERT(Buf.AppendByte(out, used, c))
+END Put;
+
+PROCEDURE PutHex(VAR out: Block; VAR used: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range);
+CONST Digits = "0123456789abcdef"::bytes;
+VAR i: INTEGER;
+BEGIN
+  FOR i := part.start TO part.start + part.count - 1 DO
+    Put(out, used, Digits[src[i] DIV 16]); Put(out, used, Digits[src[i] MOD 16])
+  END
+END PutHex;
+
+PROCEDURE PutInt(VAR out: Block; VAR used: INTEGER; n: INTEGER);
+VAR digits: ARRAY 20 OF BYTE; part: Bytes.Range;
+BEGIN part.count := Fmt.Decimal(digits, n); ASSERT(Buf.AppendRange(out, used, digits, part))
+END PutInt;
+
+PROCEDURE Same(e, f: P.Event): BOOLEAN;
+RETURN (e.kind = f.kind) & (e.first = f.first) & (e.last = f.last) & (e.id = f.id) & (e.qos = f.qos)
+     & (e.repeated = f.repeated) & (e.retain = f.retain) & (e.code = f.code) & (e.sessionPresent = f.sessionPresent)
+     & (e.size = f.size) & (e.part.start = f.part.start) & (e.part.count = f.part.count)
+END Same;
+
+(* The mark of a packet, up to its body. *)
+PROCEDURE Head(e: P.Event; VAR out: Block; VAR used: INTEGER);
+VAR topic: Block; part: Bytes.Range;
+BEGIN
+  CASE e.kind OF
+    P.ConnAck: Put(out, used, ORD("C")); Put(out, used, 48 + ORD(e.sessionPresent)); Put(out, used, 48 + e.code)
+  | P.Publish:
+      Put(out, used, ORD("P")); Put(out, used, 48 + ORD(e.repeated)); Put(out, used, 48 + e.qos);
+      Put(out, used, 48 + ORD(e.retain)); Put(out, used, ORD(":")); PutInt(out, used, e.id); Put(out, used, ORD(":"));
+      ASSERT(P.Topic(reader, topic, part.count) = P.Ok); PutHex(out, used, topic, part); Put(out, used, ORD(":"))
+  | P.PubAck: Put(out, used, ORD("A")); PutInt(out, used, e.id)
+  | P.SubAck: Put(out, used, ORD("S")); PutInt(out, used, e.id); Put(out, used, ORD(":"))
+  | P.UnsubAck: Put(out, used, ORD("U")); PutInt(out, used, e.id)
+  | P.PingResp: Put(out, used, ORD("R"))
+  END
+END Head;
+
+(* Read data[0..used), first bytes at first and then step at a time. The trace, the
+   status and the place must be those of the other reader. *)
+PROCEDURE Read(data: Block; used, first, step: INTEGER; trace: Block; size, status, place: INTEGER);
+VAR e, keep: P.Event; rest: Bytes.Range; out: Block; open: BOOLEAN; at, n, got, i, whole, length: INTEGER;
+BEGIN
+  ASSERT(P.SetLimit(reader, limit) = P.Ok); n := first;
+  REPEAT
+    IF n > used - at THEN n := used - at END;
+    rest.start := at; rest.count := n;
+    REPEAT
+      keep := e; got := P.Next(reader, data, rest, e);
+      IF got # P.Ok THEN ASSERT(Same(e, keep))
+      ELSE
+        ASSERT(e.first = ~open); ASSERT(e.first = (e.part.count = 0));
+        IF e.first THEN Head(e, out, whole); length := 0 END;
+        PutHex(out, whole, data, e.part); INC(length, e.part.count); open := ~e.last;
+        ASSERT(e.last = (length = e.size));
+        IF e.last THEN Put(out, whole, ORD(".")) END
+      END
+    UNTIL got # P.Ok;
+    ASSERT((got # P.NeedMore) OR (rest.count = 0) & (rest.start = at + n));
+    INC(at, n); n := step
+  UNTIL (got # P.NeedMore) OR (at = used);
+  ASSERT(P.Position(reader) = place); ASSERT(P.Finish(reader) = status);
+  IF got # P.NeedMore THEN
+    ASSERT((got = status) & (rest.start = place));
+    (* A failure is final. *)
+    ASSERT((P.Next(reader, data, rest, e) = status) & (rest.start = place))
+  END;
+  ASSERT(whole = size);
+  FOR i := 0 TO whole - 1 DO ASSERT(out[i] = trace[i]) END
+END Read;
+
+(* The input is the one of Maker. *)
+PROCEDURE Reading*;
+VAR trace: Block; size, status, place, cut: INTEGER;
+BEGIN
+  O.Read(M.wire, M.used, limit, trace, size, status, place);
+  Read(M.wire, M.used, 1, 1, trace, size, status, place);
+  FOR cut := 0 TO M.used DO Read(M.wire, M.used, cut, M.used, trace, size, status, place) END;
+  INC(readings); INC(ends[status])
+END Reading;
+
+(* ---- Writing ---- *)
+
+(* Move what Maker has into texts. *)
+PROCEDURE Keep(VAR part: Bytes.Range; from: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  part.start := end; part.count := M.used - from;
+  FOR i := from TO M.used - 1 DO texts[end] := M.wire[i]; INC(end) END;
+  M.Clear
+END Keep;
+
+PROCEDURE Equal(out: Block; start, used: INTEGER; want: Block; size: INTEGER);
+VAR i: INTEGER;
+BEGIN ASSERT(used - start = size); FOR i := 0 TO size - 1 DO ASSERT(out[start + i] = want[i]) END
+END Equal;
+
+(* Where to begin so that size bytes fit exactly, or with one byte too few. *)
+PROCEDURE Untouched(out: Block; used, start: INTEGER);
+VAR i: INTEGER;
+BEGIN ASSERT(used = start); FOR i := 0 TO Size - 1 DO ASSERT(out[i] = 0) END
+END Untouched;
+
+(* A CONNECT with everything in it that there may be [3.1]. *)
+PROCEDURE Connecting*;
+VAR out, blank: Block; login: P.Login; used, flags: INTEGER;
+BEGIN
+  M.Clear; end := 3;
+  CASE M.Below(4) OF 0: M.Say("c"::bytes) | 1: M.Clear | 2: M.Say("sensor-1"::bytes) | 3: M.Say("\u{E9}"::bytes) END;
+  login.cleanSession := (M.used = 0) OR (M.Below(2) = 0); Keep(login.client, 0);
+  CASE M.Below(6) OF
+    0: login.keepAliveSeconds := 0 | 1: login.keepAliveSeconds := 1 | 2: login.keepAliveSeconds := 60
+  | 3: login.keepAliveSeconds := 255 | 4: login.keepAliveSeconds := 256 | 5: login.keepAliveSeconds := 65535
+  END;
+  flags := 2 * ORD(login.cleanSession);
+  IF M.Below(10) < 6 THEN
+    login.hasWill := TRUE; login.willQoS := M.Below(2); login.willRetain := M.Below(2) = 0;
+    INC(flags, 4 + 8 * login.willQoS + 32 * ORD(login.willRetain));
+    M.Topic; Keep(login.willTopic, 2); M.Noise(80 * M.Below(3)); Keep(login.willPayload, 0)
+  END;
+  IF M.Below(3) > 0 THEN
+    login.hasUser := TRUE; INC(flags, 128); IF M.Below(2) = 0 THEN M.Say("ada"::bytes) END; Keep(login.user, 0);
+    IF M.Below(3) > 0 THEN login.hasPassword := TRUE; INC(flags, 64); M.Noise(4 * M.Below(3)); Keep(login.password, 0) END
+  END;
+  M.Number(4); M.Say("MQTT\u{4}"::bytes); M.Byte(flags); M.Number(login.keepAliveSeconds); M.Field(texts, login.client);
+  IF login.hasWill THEN M.Field(texts, login.willTopic); M.Field(texts, login.willPayload) END;
+  IF login.hasUser THEN M.Field(texts, login.user) END;
+  IF login.hasPassword THEN M.Field(texts, login.password) END;
+  M.Close(0, 10H, 0);
+  used := Size - M.used + 1; ASSERT(P.Connect(out, used, texts, login) = P.NoSpace); ASSERT(used = Size - M.used + 1);
+  out := blank; used := Size - M.used; ASSERT(P.Connect(out, used, texts, login) = P.Ok); Equal(out, Size - M.used, used, M.wire, M.used);
+  INC(writings)
+END Connecting;
+
+(* The head of a PUBLISH, which must also leave room for its payload in the length [3.3]. *)
+PROCEDURE Publishing*;
+VAR out, blank: Block; head, used: INTEGER; h: P.Head;
+BEGIN
+  M.Clear; end := 3; M.Topic; Keep(h.name, 2); h.retain := M.Below(2) = 0;
+  IF M.Below(2) = 0 THEN h.qos := 1; h.id := M.Identifier(); h.repeated := M.Below(2) = 0 END;
+  CASE M.Below(5) OF 0: h.size := 0 | 1: h.size := 1 | 2: h.size := 50 | 3: h.size := 127 | 4: h.size := 300 END;
+  M.Field(texts, h.name); IF h.qos = 1 THEN M.Number(h.id) END; M.Noise(h.size);
+  M.Close(0, 30H + 8 * ORD(h.repeated) + 2 * h.qos + ORD(h.retain), 0); head := M.used - h.size;
+  used := Size - head + 1; ASSERT(P.BeginPublish(out, used, texts, h) = P.NoSpace); Untouched(out, used, Size - head + 1);
+  used := Size - head; ASSERT(P.BeginPublish(out, used, texts, h) = P.Ok); Equal(out, Size - head, used, M.wire, head);
+  INC(writings)
+END Publishing;
+
+(* SUBSCRIBE [3.8] and UNSUBSCRIBE [3.10] for a filter of count bytes that ends in tail. *)
+PROCEDURE Filtering*(count: INTEGER; tail: ARRAY OF BYTE; qos: INTEGER);
+VAR out, blank: Block; used, i: INTEGER; h: P.Head;
+BEGIN
+  M.Clear; end := 3; FOR i := 1 TO count - LEN(tail) DO M.Byte(120) END; M.Say(tail); Keep(h.name, 0); h.id := 1234H; h.qos := qos;
+  M.Number(h.id); M.Field(texts, h.name); M.Byte(qos); M.Close(0, 82H, 0);
+  used := Size - M.used + 1; ASSERT(P.Subscribe(out, used, texts, h) = P.NoSpace); Untouched(out, used, Size - M.used + 1);
+  used := Size - M.used; ASSERT(P.Subscribe(out, used, texts, h) = P.Ok); Equal(out, Size - M.used, used, M.wire, M.used);
+  M.Clear; M.Number(h.id); M.Field(texts, h.name); M.Close(0, 0A2H, 0); out := blank;
+  used := Size - M.used + 1; ASSERT(P.Unsubscribe(out, used, texts, h) = P.NoSpace); Untouched(out, used, Size - M.used + 1);
+  used := Size - M.used; ASSERT(P.Unsubscribe(out, used, texts, h) = P.Ok); Equal(out, Size - M.used, used, M.wire, M.used);
+  INC(writings)
+END Filtering;
+
+(* ---- Matching ---- *)
+
+PROCEDURE Matching*(filter: Block; fSize: INTEGER; topic: Block; tSize: INTEGER);
+VAR f, t: Bytes.Range; i: INTEGER; matches: BOOLEAN;
+BEGIN
+  f.start := 1; f.count := fSize; FOR i := 0 TO fSize - 1 DO texts[1 + i] := filter[i] END;
+  t.start := fSize + 2; t.count := tSize; FOR i := 0 TO tSize - 1 DO texts[t.start + i] := topic[i] END;
+  matches := O.Matches(filter, fSize, topic, tSize);
+  ASSERT(P.ValidFilter(texts, f) = O.GoodFilter(filter, 0, fSize)); ASSERT(P.ValidTopic(texts, t) = O.GoodTopic(topic, 0, tSize));
+  ASSERT(P.Matches(texts, f, texts, t) = matches); INC(matchings); IF matches THEN INC(matched) END
+END Matching;
+
+BEGIN limit := P.MaxPacket
+END Check.

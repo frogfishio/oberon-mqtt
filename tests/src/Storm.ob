@@ -1,0 +1,139 @@
+MODULE Storm;
+(* The client against Broker, which keeps sessions and wills and is strict. *)
+IMPORT MQTT, Text, Wire, TCP := Net.TCP, P := Process.Children, Process, IO, IO.Console;
+
+CONST Count = 1500; Patience = 30000;   (* for a busy machine; what is awaited comes much sooner *)
+
+TYPE Server = RECORD child: P.Child; control: TCP.Stream; port: INTEGER END;
+
+VAR calm, rough: Server; granted: INTEGER;
+
+PROCEDURE Number(VAR s: Server): INTEGER;
+VAR data: BYTES; n, i: INTEGER;
+BEGIN data := Wire.Read(s.control, 4); ASSERT(LEN(data) = 4); FOR i := 0 TO 3 DO n := 256 * n + data[i] END
+RETURN n
+END Number;
+
+(* This program again, as Broker. chaos is the chance in 1000 that it hangs up at a message or acknowledgement. *)
+PROCEDURE Start(VAR s: Server; chaos: INTEGER);
+VAR listener: TCP.Listener; at: INTEGER; name: STRING; args: ARRAY 2 OF STRING;
+BEGIN
+  Wire.Listen(listener, at); ASSERT(Process.ProgramName(name) = Process.Ok);
+  args[0] := Text.FromInt(at); args[1] := Text.FromInt(chaos); ASSERT(P.Start(s.child, name, args, 2) = P.Ok);
+  Wire.Accept(listener, s.control); ASSERT(TCP.CloseListener(listener) = IO.Ok); s.port := Number(s)
+END Start;
+
+(* The broker must have found no fault in anything that the client sent. *)
+PROCEDURE Stop(VAR s: Server; VAR hangups: INTEGER);
+VAR outcome: P.Outcome;
+BEGIN
+  ASSERT(Wire.Write(s.control, BYTES("."::bytes))); ASSERT(Number(s) = 0); hangups := Number(s);
+  ASSERT(P.Wait(s.child, 15000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome)); ASSERT(TCP.Close(s.control) = IO.Ok)
+END Stop;
+
+PROCEDURE Open(VAR c: MQTT.Client; port: INTEGER; name: STRING; clean: BOOLEAN; keep: INTEGER);
+VAR o: MQTT.Options;
+BEGIN
+  MQTT.Defaults(o); o.clientId := name; o.cleanSession := clean; o.keepAliveSeconds := keep; o.timeoutMillis := 60000;
+  o.will.topic := "will/" + name; o.will.payload := BYTES("gone"::bytes); o.user := "ada"; o.password := "secret";
+  ASSERT(MQTT.ConnectWith(c, "localhost", port, o) = MQTT.Ok)
+END Open;
+
+PROCEDURE Expect(VAR c: MQTT.Client; topic, text: STRING; qos: INTEGER; retain: BOOLEAN);
+VAR m: MQTT.Message; got: STRING;
+BEGIN
+  ASSERT(MQTT.Receive(c, Patience, m) = MQTT.Ok); ASSERT(MQTT.AsText(m, got) = MQTT.Ok);
+  ASSERT((m.topic = topic) & (got = text) & (m.qos = qos) & (m.retain = retain) & ~m.repeated)
+END Expect;
+
+(* Nothing may arrive. What does is shown. *)
+PROCEDURE Quiet(VAR c: MQTT.Client; wait: INTEGER);
+VAR m: MQTT.Message; status: INTEGER;
+BEGIN
+  status := MQTT.Receive(c, wait, m);
+  IF status # MQTT.NoMessage THEN ASSERT(Console.PrintLine("not quiet: status " + (Text.FromInt(status) + (", topic " + m.topic))) = IO.Ok); ASSERT(FALSE) END
+END Quiet;
+
+PROCEDURE Basics;
+VAR a, b, c: MQTT.Client; m: MQTT.Message; big: STRING;
+BEGIN
+  Open(a, calm.port, "a", TRUE, 60); Open(b, calm.port, "b", TRUE, 60);
+  ASSERT(MQTT.Subscribe(a, "x/#", 1, granted) = MQTT.Ok); ASSERT(granted = 1);
+  ASSERT(MQTT.Subscribe(a, "secret/x", 1, granted) = MQTT.Denied); ASSERT(MQTT.Subscribe(a, "will/+", 0, granted) = MQTT.Ok);
+  ASSERT(MQTT.Publish(b, "x", "one", 1) = MQTT.Ok); ASSERT(MQTT.Publish(b, "x/y", "two", 0) = MQTT.Ok);
+  ASSERT(MQTT.PublishRetained(b, "x/kept", "three", 1) = MQTT.Ok);
+  Expect(a, "x", "one", 1, FALSE); Expect(a, "x/y", "two", 0, FALSE); Expect(a, "x/kept", "three", 1, FALSE);
+  Quiet(a, 50);
+  ASSERT(MQTT.Subscribe(b, "x/kept", 1, granted) = MQTT.Ok); Expect(b, "x/kept", "three", 1, TRUE);
+  ASSERT(MQTT.PublishRetained(b, "x/kept", "", 1) = MQTT.Ok); Expect(b, "x/kept", "", 1, FALSE); Expect(a, "x/kept", "", 1, FALSE);
+  ASSERT(MQTT.Unsubscribe(b, "x/kept") = MQTT.Ok); ASSERT(MQTT.Publish(a, "x/kept", "four", 1) = MQTT.Ok);
+  Expect(a, "x/kept", "four", 1, FALSE); Quiet(b, 50);
+  (* Its length takes four bytes. The broker sends it on before a reads. *)
+  ASSERT(Text.Repeat("0123456789", 240000, big)); ASSERT(MQTT.Publish(b, "x/big", big, 1) = MQTT.Ok);
+  Expect(a, "x/big", big, 1, FALSE); Quiet(a, 50);
+  (* An orderly end publishes no will. The same name again ends the older connection, and does. *)
+  MQTT.Close(b); Quiet(a, 200);
+  Open(b, calm.port, "same", TRUE, 60); Open(c, calm.port, "same", TRUE, 60); Expect(a, "will/same", "gone", 0, FALSE);
+  ASSERT(MQTT.Receive(b, 1000, m) = MQTT.Lost); ASSERT(~MQTT.Connected(b) & MQTT.Connected(c));
+  MQTT.Close(a); MQTT.Close(b); MQTT.Close(c)
+END Basics;
+
+PROCEDURE Lives;
+VAR a, b: MQTT.Client; m: MQTT.Message; i: INTEGER;
+BEGIN
+  Open(a, calm.port, "watch", TRUE, 60); ASSERT(MQTT.Subscribe(a, "will/#", 1, granted) = MQTT.Ok);
+  Open(b, calm.port, "short", TRUE, 2);
+  Quiet(b, 5000);
+  FOR i := 1 TO 20 DO Wire.Sleep(200); ASSERT(MQTT.KeepAlive(b) = MQTT.Ok) END;
+  Quiet(a, 0);
+  (* Nothing more from b. The will says when the broker has hung up. *)
+  Expect(a, "will/short", "gone", 0, FALSE); ASSERT(MQTT.Receive(b, Patience, m) = MQTT.Lost); MQTT.Close(a); MQTT.Close(b)
+END Lives;
+
+(* Hang-ups at random moments, on both sides of a broker that keeps sessions. Every
+   message must arrive, and its first arrivals in order. *)
+PROCEDURE Rough;
+VAR a, b: MQTT.Client; m: MQTT.Message; i, n, at, next, status, breaks, repeats: INTEGER; text: STRING;
+
+  PROCEDURE Again(VAR c: MQTT.Client);
+  VAR status, tries: INTEGER;
+  BEGIN
+    REPEAT INC(breaks); INC(tries); status := MQTT.Reconnect(c); ASSERT(tries < 200);
+      ASSERT((status = MQTT.Ok) OR (status = MQTT.Lost))
+    UNTIL status = MQTT.Ok;
+    ASSERT(MQTT.SessionPresent(c) & (MQTT.Unacknowledged(c) = 0))
+  END Again;
+
+  PROCEDURE Hear(wait: INTEGER);
+  BEGIN
+    status := MQTT.Receive(b, wait, m);
+    WHILE status # MQTT.NoMessage DO
+      IF status = MQTT.Ok THEN
+        ASSERT(MQTT.AsText(m, text) = MQTT.Ok); ASSERT(Text.ParseInt(text, n, at) = 0);
+        ASSERT(n <= next + 1); IF n = next + 1 THEN next := n ELSE INC(repeats) END
+      ELSE ASSERT(status = MQTT.Lost); Again(b)
+      END;
+      status := MQTT.Receive(b, wait, m)
+    END
+  END Hear;
+
+BEGIN
+  Open(a, rough.port, "from", FALSE, 60); Open(b, rough.port, "to", FALSE, 60);
+  WHILE MQTT.Subscribe(b, "n", 1, granted) # MQTT.Ok DO Again(b) END;
+  FOR i := 1 TO Count DO
+    status := MQTT.Publish(a, "n", Text.FromInt(i), 1);
+    IF status # MQTT.Ok THEN ASSERT((status = MQTT.Lost) & (MQTT.Unacknowledged(a) = 1)); Again(a) END;
+    IF i MOD 7 = 0 THEN Hear(0) END
+  END;
+  Hear(500); ASSERT(next = Count); ASSERT((breaks > 50) & (repeats > 20));
+  MQTT.Close(a); MQTT.Close(b)
+END Rough;
+
+PROCEDURE Run*;
+VAR bad: MQTT.Client; o: MQTT.Options; hangups: INTEGER;
+BEGIN
+  Start(calm, 0); Start(rough, 50);
+  MQTT.Defaults(o); o.user := "bad"; ASSERT(MQTT.ConnectWith(bad, "127.0.0.1", calm.port, o) = MQTT.Denied);
+  Basics; Lives; Rough; Stop(calm, hangups); ASSERT(hangups = 0); Stop(rough, hangups); ASSERT(hangups > 50)
+END Run;
+END Storm.

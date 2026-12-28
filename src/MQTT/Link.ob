@@ -1,0 +1,798 @@
+MODULE MQTT;
+IMPORT P := MQTT.Packet, Stream := TLS.Stream, TCP := Net.TCP, E := Host.Events, S := Net.Status,
+       DNS, Dial := DNS.Dial, IO, B := Bytes, M := Bytes.Managed, Time, Text;
+
+(* The connection itself. All waiting happens in Pump, which writes, reads and keeps
+   the connection alive in one loop, so neither side can block the other. *)
+
+CONST
+  InputSize = 16384;   (* LIMITS.md#pieces *)
+  Token = 1; Ids = 65536;   (* LIMITS.md#fixed-by-the-standard *)
+  Late = -1;            (* s.due has passed; what that means is up to the call *)
+  Batch = 64; MaxSpare = 1024; BlockSize = 240; MaxPacked = 65536;   (* LIMITS.md#messages-in-memory *)
+  Extra = 256;          (* blocks read after that to complete a message that is there *)
+
+  (* What a call waits for, besides P.ConnAck, P.PubAck, P.SubAck and P.UnsubAck.
+     Any other acknowledgement is one that nobody asked for. *)
+  WantNothing = 0; WantMessage = 20; WantSent = 21;
+
+TYPE
+  Range = B.Range;
+
+  Block = POINTER TO RECORD data: ARRAY BlockSize OF BYTE; next: Block END;
+
+  (* A message that has arrived, and then id is 0 if there is nothing to acknowledge. Or a
+     QoS 1 message without an acknowledgement, and then end is the value of s.queued behind
+     it, or 0 if it was not sent on this connection. The bytes of its topic and of its payload
+     are in blocks, one behind the other. Those of a large message are in message, and then
+     blocks is NIL. *)
+  Item = POINTER TO RECORD
+    message: Message; topicSize, size: INTEGER; blocks, lastBlock: Block;
+    id, end: INTEGER; uncertain: BOOLEAN; next: Item
+  END;
+
+  (* out is what is still to send, from byte sent on. queued and written count all
+     bytes of this connection. Between calls kept is empty if open. *)
+  State = RECORD
+    id: INTEGER;
+    open, greeted: BOOLEAN;      (* there is a socket; the server has accepted us *)
+    stuck: BOOLEAN;              (* nothing more can be sent *)
+    stream: Stream.Stream; events: E.Handle;
+    reason: STRING;              (* why TLS failed *)
+    options: Options; address: STRING; port: INTEGER;
+    due, last, pingAt, silentAt: Time.Instant; pings: INTEGER;
+    hasLast: BOOLEAN;            (* last is the end of the call, whatever moves *)
+    moved: INTEGER;              (* bytes of what the call sends that left in this period *)
+    pingEnd, pingLast: INTEGER;  (* the value of queued behind the oldest unanswered ping, or a later one, and behind the last *)
+    out: BYTES; sent, queued, written: INTEGER;
+    reader: P.Reader; input: ARRAY InputSize OF BYTE; rest: Range;
+    want, wantId, wantEnd, code: INTEGER; got, sessionPresent: BOOLEAN;
+    partial: Item; dropping: BOOLEAN;
+    waiting, lastWaiting: Item; waitingCount, waitingBytes: INTEGER;
+    had: INTEGER;                (* the identifier of the message the program has *)
+    inUse: ARRAY Ids DIV 64 OF SET;   (* identifiers of messages not acknowledged *)   (* LIMITS.md#fixed-by-the-standard *)
+    spare: Item; spareCount: INTEGER; (* items that hold nothing *)
+    spareBlock: Block; blockCount: INTEGER;
+    kept, lastKept: Item; keptCount, lastPacket: INTEGER;
+    ids: ARRAY Ids DIV 64 OF SET;     (* identifiers of kept messages *)   (* LIMITS.md#fixed-by-the-standard *)
+    next: Handle
+  END;
+
+(* ---- Bytes and packets ---- *)
+
+PROCEDURE Frozen(src: ARRAY OF BYTE; used: INTEGER): BYTES;
+VAR value: BYTES;
+BEGIN ASSERT(M.Freeze(src, used, value) = M.Ok)
+RETURN value
+END Frozen;
+
+(* FALSE if data does not fit. *)
+PROCEDURE Load(data: BYTES; VAR dst: ARRAY OF BYTE; VAR part: Range): BOOLEAN;
+BEGIN part.start := 0; part.count := LEN(data)
+RETURN M.CopyFrom(data, part, dst, 0)
+END Load;
+
+(* data with its length before it, as in P.Field. *)
+PROCEDURE Field(data: BYTES): BYTES;
+VAR size: ARRAY 2 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN size[0] := LEN(data) DIV 256; size[1] := LEN(data) MOD 256
+RETURN BYTES(size) + data
+END Field;
+
+PROCEDURE Fine(data: BYTES; topic: BOOLEAN): BOOLEAN;
+VAR text: ARRAY P.MaxText OF BYTE; part: Range;
+RETURN Load(data, text, part) & (topic & P.ValidTopic(text, part) OR ~topic & P.ValidText(text, part))
+END Fine;
+
+(* The CONNECT packet for these options. *)
+PROCEDURE Greeting(o: Options; VAR data: BYTES): INTEGER;
+VAR login: P.Login; head: ARRAY 32 OF BYTE; n, status: INTEGER; client, topic, user, password, rest: BYTES;   (* LIMITS.md#short-pieces *)
+BEGIN
+  client := Text.Encode(o.clientId); topic := Text.Encode(o.will.topic);
+  user := Text.Encode(o.user); password := Text.Encode(o.password);
+  login.client.count := LEN(client); login.cleanSession := o.cleanSession;
+  login.keepAliveSeconds := o.keepAliveSeconds;
+  login.hasWill := LEN(topic) > 0; login.willTopic.count := LEN(topic);
+  login.willPayload.count := LEN(o.will.payload); login.willQoS := o.will.qos; login.willRetain := o.will.retain;
+  login.hasUser := LEN(user) > 0; login.user.count := LEN(user);
+  login.hasPassword := LEN(password) > 0; login.password.count := LEN(password);
+  status := P.BeginConnect(head, n, login);
+  IF (status = Ok) & (~Fine(client, FALSE) OR ~Fine(user, FALSE) OR login.hasWill & ~Fine(topic, TRUE)) THEN
+    status := Syntax
+  END;
+  IF status = Ok THEN
+    rest := Field(client);
+    IF login.hasWill THEN rest := rest + (Field(topic) + Field(o.will.payload)) END;
+    IF login.hasUser THEN rest := rest + Field(user) END;
+    IF login.hasPassword THEN rest := rest + Field(password) END;
+    data := Frozen(head, n) + rest
+  END
+RETURN status
+END Greeting;
+
+(* The first n bytes of the PUBLISH packet for m, before its payload. *)
+PROCEDURE Heading(o: Options; m: Message; id: INTEGER; repeated: BOOLEAN; VAR packet: ARRAY OF BYTE; VAR n: INTEGER): INTEGER;
+VAR topic: ARRAY P.MaxText OF BYTE; head: P.Head; status: INTEGER;
+BEGIN
+  IF ~Load(Text.Encode(m.topic), topic, head.name) THEN status := Syntax
+  ELSE
+    head.id := id; head.qos := m.qos; head.retain := m.retain; head.repeated := repeated;
+    head.size := LEN(m.payload); status := P.BeginPublish(packet, n, topic, head);
+    IF (status = Ok) & (2 + head.name.count + 2 * m.qos + head.size > o.maxPacketBytes) THEN status := TooLarge END
+  END
+RETURN status
+END Heading;
+
+(* The PUBLISH packet for m. *)
+PROCEDURE Publication(o: Options; m: Message; id: INTEGER; repeated: BOOLEAN; VAR data: BYTES): INTEGER;
+VAR packet: ARRAY P.MaxHead OF BYTE; n, status: INTEGER;
+BEGIN
+  status := Heading(o, m, id, repeated, packet, n);
+  IF status = Ok THEN data := Frozen(packet, n) + m.payload END
+RETURN status
+END Publication;
+
+(* Whether m can be sent. *)
+PROCEDURE Sendable(o: Options; m: Message): INTEGER;
+VAR packet: ARRAY P.MaxHead OF BYTE; n: INTEGER;
+RETURN Heading(o, m, m.qos, FALSE, packet, n)
+END Sendable;
+
+(* The SUBSCRIBE or UNSUBSCRIBE packet for filter. *)
+PROCEDURE Subscription(filter: STRING; id, qos: INTEGER; begin: BOOLEAN; VAR data: BYTES): INTEGER;
+VAR name: ARRAY P.MaxText OF BYTE; packet: ARRAY P.MaxHead OF BYTE; head: P.Head; n, status: INTEGER;
+BEGIN
+  IF ~Load(Text.Encode(filter), name, head.name) THEN status := Syntax
+  ELSE
+    head.id := id; head.qos := qos;
+    IF begin THEN status := P.Subscribe(packet, n, name, head) ELSE status := P.Unsubscribe(packet, n, name, head) END;
+    IF status = Ok THEN data := Frozen(packet, n) END
+  END
+RETURN status
+END Subscription;
+
+(* The next identifier that no kept message has. There are never 65535 of those,
+   because Deliver refuses to go that far. It counts as used once lastPacket is it. *)
+PROCEDURE NextId(s: Handle): INTEGER;
+VAR id: INTEGER;
+BEGIN
+  id := s.lastPacket;
+  REPEAT id := id MOD (Ids - 1) + 1 UNTIL ~(id MOD 64 IN s.ids[id DIV 64])
+RETURN id
+END NextId;
+
+(* ---- Time ---- *)
+
+PROCEDURE After(ms: INTEGER; VAR due: Time.Instant);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN
+  Time.Now(clock, now); ASSERT(Time.Milliseconds(ms, delay)); ASSERT(Time.Deadline(now, delay, due))
+END After;
+
+PROCEDURE Past(due: Time.Instant): BOOLEAN;
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now)
+RETURN Time.Expired(now, due)
+END Past;
+
+(* A new period of the call, but never past its end. *)
+PROCEDURE SetPeriod(s: Handle);
+BEGIN
+  s.moved := 0; After(s.options.timeoutMillis, s.due);
+  IF s.hasLast & Time.Expired(s.due, s.last) THEN s.due := s.last END
+END SetPeriod;
+
+(* The start of a call. A longestMillis that no clock can count to is no end. *)
+PROCEDURE Begin(s: Handle);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN
+  Time.Now(clock, now); s.hasLast := Time.Milliseconds(s.options.longestMillis, delay) & Time.Deadline(now, delay, s.last);
+  SetPeriod(s)
+END Begin;
+
+(* Whether the time is up. If enough moved in it, there is a new period: the line is
+   slow, but the server is there. Nothing counts before the login is done. *)
+PROCEDURE Overdue(s: Handle): BOOLEAN;
+BEGIN
+  IF Past(s.due) & (s.moved * 1000 >= s.options.leastRate * s.options.timeoutMillis) THEN SetPeriod(s) END   (* LIMITS.md#usual-times *)
+RETURN Past(s.due)
+END Overdue;
+
+(* ---- Sending ---- *)
+
+(* The server just heard from us. Half the interval leaves time for a slow call. *)
+PROCEDURE Heartbeat(s: Handle);
+BEGIN After(s.options.keepAliveSeconds * 500, s.pingAt)
+END Heartbeat;
+
+(* Put one whole packet behind what is still to send. *)
+PROCEDURE Queue(s: Handle; data: BYTES);
+BEGIN s.out := s.out + data; INC(s.queued, LEN(data)); Heartbeat(s)
+END Queue;
+
+(* Queue a ping if one is due. *)
+PROCEDURE Beat(s: Handle);
+VAR packet: ARRAY 2 OF BYTE; n: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  IF s.greeted & (s.options.keepAliveSeconds > 0) & Past(s.pingAt) THEN
+    ASSERT(P.Ping(packet, n) = P.Ok); Queue(s, BYTES(packet)); s.pingLast := s.queued;
+    IF s.pings = 0 THEN s.pingEnd := s.queued; After(s.options.timeoutMillis, s.silentAt) END;
+    INC(s.pings)
+  END
+END Beat;
+
+(* Acknowledge the message that the program had. *)
+PROCEDURE Approve(s: Handle);
+VAR packet: ARRAY 4 OF BYTE; n: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  IF s.had # 0 THEN
+    ASSERT(P.Acknowledge(packet, n, s.had) = P.Ok); Queue(s, BYTES(packet));
+    EXCL(s.inUse[s.had DIV 64], s.had MOD 64); s.had := 0
+  END
+END Approve;
+
+(* n more bytes have left. Only those of what the call sends count for leastRate: there
+   is an end to them, but not to pings. A server cannot answer a ping that still waits
+   behind a large message, so its time begins when it has left. *)
+PROCEDURE Gone(s: Handle; n: INTEGER);
+VAR left: INTEGER;
+BEGIN
+  left := s.wantEnd - s.written; IF left > n THEN left := n END;
+  IF left > 0 THEN INC(s.moved, left) END;
+  IF (s.pings > 0) & (s.written < s.pingEnd) THEN After(s.options.timeoutMillis, s.silentAt) END;
+  INC(s.sent, n); INC(s.written, n); Heartbeat(s)
+END Gone;
+
+(* Write until the system takes no more, or the time is up: a server that takes everything
+   at once never makes the client wait. One block goes out even then, so that a Receive
+   that does not wait sends its acknowledgement. If the stream breaks, there may still be
+   something to read. *)
+PROCEDURE Drain(s: Handle);
+VAR block: ARRAY InputSize OF BYTE; part: Range; code, n: INTEGER; blank: BYTES; late: BOOLEAN;
+BEGIN
+  code := IO.Ok;
+  WHILE (code = IO.Ok) & ~late & ~s.stuck & (s.sent < LEN(s.out)) DO
+    part.start := s.sent; part.count := LEN(s.out) - s.sent;
+    IF part.count > InputSize THEN part.count := InputSize END;
+    ASSERT(M.CopyFrom(s.out, part, block, 0));
+    code := Stream.WriteSome(s.stream, block, 0, part.count, n);
+    IF n > 0 THEN Gone(s, n) END;
+    s.stuck := (code # IO.Ok) & (code # IO.WouldBlock); late := Overdue(s)
+  END;
+  IF s.sent = LEN(s.out) THEN s.out := blank; s.sent := 0 END
+END Drain;
+
+(* ---- Messages in memory ---- *)
+
+(* Thousands of small messages may wait or be kept. If each were a STRING and a BYTES, the
+   heap of Oberon 1.2.0 would have a gap for each, look through all of them each time, and
+   need many seconds. So small messages lie in blocks of one size, which are made several at
+   a time and used again. *)
+
+(* An item that holds nothing, or NIL without memory. *)
+PROCEDURE Fresh(s: Handle): Item;
+VAR item: Item; i: INTEGER;
+BEGIN
+  IF s.spare = NIL THEN
+    REPEAT NEW(item); IF item # NIL THEN item.next := s.spare; s.spare := item; INC(s.spareCount) END; INC(i)
+    UNTIL (item = NIL) OR (i = Batch)
+  END;
+  item := s.spare; IF item # NIL THEN s.spare := item.next; item.next := NIL; DEC(s.spareCount) END
+RETURN item
+END Fresh;
+
+PROCEDURE FreshBlock(s: Handle): Block;
+VAR block: Block; i: INTEGER;
+BEGIN
+  IF s.spareBlock = NIL THEN
+    REPEAT NEW(block); IF block # NIL THEN block.next := s.spareBlock; s.spareBlock := block; INC(s.blockCount) END; INC(i)
+    UNTIL (block = NIL) OR (i = Batch)
+  END;
+  block := s.spareBlock; IF block # NIL THEN s.spareBlock := block.next; block.next := NIL; DEC(s.blockCount) END
+RETURN block
+END FreshBlock;
+
+(* The item and its blocks are not used any more. *)
+PROCEDURE Drop(s: Handle; item: Item);
+VAR none: Message; block, next: Block;
+BEGIN
+  IF item # NIL THEN
+    block := item.blocks; item.blocks := NIL; item.lastBlock := NIL; item.topicSize := 0; item.size := 0;
+    WHILE block # NIL DO
+      next := block.next;
+      IF s.blockCount >= MaxSpare THEN FREE(block) ELSE block.next := s.spareBlock; s.spareBlock := block; INC(s.blockCount) END;
+      block := next
+    END
+  END;
+  IF s.spareCount >= MaxSpare THEN FREE(item)
+  ELSIF item # NIL THEN
+    item.message := none; item.id := 0; item.end := 0; item.uncertain := FALSE; item.next := s.spare; s.spare := item; INC(s.spareCount)
+  END
+END Drop;
+
+PROCEDURE Copy(src: ARRAY OF BYTE; from: INTEGER; VAR dst: ARRAY OF BYTE; to, count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO dst[to + i] := src[from + i] END
+END Copy;
+
+(* Put this part of src behind what the item holds. FALSE without memory. *)
+PROCEDURE Pack(s: Handle; item: Item; src: ARRAY OF BYTE; part: Range): BOOLEAN;
+VAR at, n, end: INTEGER; block: Block; ok: BOOLEAN;
+BEGIN
+  at := part.start; end := part.start + part.count; ok := TRUE;
+  WHILE ok & (at < end) DO
+    IF item.size MOD BlockSize = 0 THEN
+      block := FreshBlock(s); ok := block # NIL;
+      IF ok THEN IF item.blocks = NIL THEN item.blocks := block ELSE item.lastBlock.next := block END; item.lastBlock := block END
+    END;
+    IF ok THEN
+      n := BlockSize - item.size MOD BlockSize; IF n > end - at THEN n := end - at END;
+      Copy(src, at, item.lastBlock.data, item.size MOD BlockSize, n); INC(item.size, n); INC(at, n)
+    END
+  END
+RETURN ok
+END Pack;
+
+(* The message of an item. *)
+PROCEDURE Unpack(item: Item; VAR m: Message);
+VAR all: ARRAY MaxPacked OF BYTE; part: Range; block: Block; at, n: INTEGER;
+BEGIN
+  m := item.message; block := item.blocks;
+  IF block # NIL THEN
+    WHILE block # NIL DO n := item.size - at; IF n > BlockSize THEN n := BlockSize END; Copy(block.data, 0, all, at, n); INC(at, n); block := block.next END;
+    part.count := item.topicSize; ASSERT(Text.DecodeField(all, part, m.topic, at) = 0);
+    part.start := item.topicSize; part.count := item.size - item.topicSize; ASSERT(M.FreezeRange(all, MaxPacked, part, m.payload) = M.Ok)
+  END
+END Unpack;
+
+PROCEDURE Weight(item: Item): INTEGER;
+RETURN item.size + LEN(item.message.topic) + LEN(item.message.payload)
+END Weight;
+
+PROCEDURE Append(s: Handle; item: Item);
+BEGIN
+  IF s.waiting = NIL THEN s.waiting := item ELSE s.lastWaiting.next := item END;
+  s.lastWaiting := item; INC(s.waitingCount); INC(s.waitingBytes, Weight(item))
+END Append;
+
+(* ---- What the server sends ---- *)
+
+(* The head of a message. Everything is checked before its payload is stored. *)
+PROCEDURE Incoming(s: Handle; e: P.Event): INTEGER;
+VAR name: ARRAY P.MaxText OF BYTE; part: Range; status, at: INTEGER; used: BOOLEAN;
+BEGIN
+  used := (e.id # 0) & (e.id MOD 64 IN s.inUse[e.id DIV 64]); status := Ok;
+  ASSERT(P.Topic(s.reader, name, part.count) = P.Ok);
+  (* The same message again, which some servers send without a new connection. *)
+  IF used & e.repeated THEN s.dropping := TRUE
+  ELSIF used THEN status := Corrupt
+  ELSIF (s.waitingCount >= s.options.maxWaiting)
+     OR (part.count + e.size > s.options.maxWaitingBytes - s.waitingBytes) THEN status := TooLarge
+  ELSE
+    s.partial := Fresh(s);
+    IF s.partial = NIL THEN status := NoMemory
+    ELSE
+      IF part.count + e.size > MaxPacked THEN ASSERT(Text.DecodeField(name, part, s.partial.message.topic, at) = 0)
+      ELSIF ~Pack(s, s.partial, name, part) THEN status := NoMemory END;
+      s.partial.topicSize := part.count; s.partial.id := e.id; s.partial.message.qos := e.qos;
+      s.partial.message.retain := e.retain; s.partial.message.repeated := e.repeated
+    END
+  END
+RETURN status
+END Incoming;
+
+PROCEDURE Arriving(s: Handle; e: P.Event): INTEGER;
+VAR status: INTEGER; piece: BYTES; item: Item;
+BEGIN
+  status := Ok;
+  IF e.first THEN status := Incoming(s, e) END;
+  IF (status = Ok) & ~s.dropping THEN
+    item := s.partial;
+    IF e.part.count > 0 THEN
+      IF item.blocks # NIL THEN IF ~Pack(s, item, s.input, e.part) THEN status := NoMemory END
+      ELSE
+        ASSERT(M.FreezeRange(s.input, InputSize, e.part, piece) = M.Ok);
+        item.message.payload := item.message.payload + piece
+      END
+    END;
+    IF e.last & (status = Ok) THEN
+      IF item.id # 0 THEN INCL(s.inUse[item.id DIV 64], item.id MOD 64) END;
+      s.partial := NIL; Append(s, item)
+    END
+  END;
+  IF e.last THEN s.dropping := FALSE END
+RETURN status
+END Arriving;
+
+(* A PUBACK must be for a message that was sent whole. *)
+PROCEDURE Settle(s: Handle; id: INTEGER): INTEGER;
+VAR k, before: Item; status: INTEGER;
+BEGIN
+  k := s.kept; status := Corrupt;
+  WHILE (k # NIL) & (k.id # id) DO before := k; k := k.next END;
+  IF (k # NIL) & (k.end > 0) & (k.end <= s.written) THEN
+    IF before = NIL THEN s.kept := k.next ELSE before.next := k.next END;
+    IF s.lastKept = k THEN s.lastKept := before END;
+    EXCL(s.ids[id DIV 64], id MOD 64); DEC(s.keptCount); Drop(s, k); status := Ok
+  END
+RETURN status
+END Settle;
+
+PROCEDURE Accept(s: Handle; e: P.Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  (* CONNACK comes first, and only once. *)
+  IF (e.kind = P.ConnAck) # (s.want = P.ConnAck) THEN status := Corrupt
+  ELSE
+    CASE e.kind OF
+      P.ConnAck: s.code := e.code; s.sessionPresent := e.sessionPresent; s.got := TRUE
+    | P.Publish: status := Arriving(s, e)
+    | P.PubAck: status := Settle(s, e.id)
+    | P.SubAck, P.UnsubAck:
+        IF (s.want # e.kind) OR (e.id # s.wantId) OR (s.written < s.wantEnd)
+           OR (e.kind = P.SubAck) & (e.size # 1) THEN status := Corrupt
+        ELSIF e.last THEN
+          IF e.kind = P.SubAck THEN s.code := s.input[e.part.start] END;
+          s.got := TRUE
+        END
+    | P.PingResp: IF s.pings > 0 THEN DEC(s.pings); s.pingEnd := s.pingLast ELSE status := Corrupt END
+    END
+  END
+RETURN status
+END Accept;
+
+(* Whether the call has what it wants. *)
+PROCEDURE Enough(s: Handle): BOOLEAN;
+VAR enough: BOOLEAN;
+BEGIN
+  CASE s.want OF
+    WantNothing: enough := FALSE
+  | WantMessage: enough := s.waiting # NIL
+    (* Nothing happens between calls, so what waits inside TLS would stay there. *)
+  | WantSent: enough := (s.written >= s.wantEnd) & ~Stream.Unsent(s.stream)
+  | P.PubAck: enough := s.kept = NIL
+  | P.ConnAck, P.SubAck, P.UnsubAck: enough := s.got
+  END
+RETURN enough
+END Enough;
+
+(* Take in what was read, but no more than the call wants: what stays in input, and
+   then in the system, slows the server down and not us. *)
+PROCEDURE Digest(s: Handle): INTEGER;
+VAR status, code: INTEGER; e: P.Event;
+BEGIN
+  status := Ok; code := P.Ok;
+  WHILE (status = Ok) & (code = P.Ok) & ~Enough(s) DO
+    code := P.Next(s.reader, s.input, s.rest, e);
+    IF code = P.Ok THEN status := Accept(s, e)
+    ELSIF code # P.NeedMore THEN status := code
+    END
+  END
+RETURN status
+END Digest;
+
+(* Read one block into input, which is used up. *)
+PROCEDURE Fill(s: Handle): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  s.rest.start := 0; code := Stream.ReadSome(s.stream, s.input, 0, InputSize, s.rest.count);
+  IF code = IO.Ok THEN After(s.options.timeoutMillis, s.silentAt) END
+RETURN code
+END Fill;
+
+(* ---- Waiting ---- *)
+
+(* Wait until the stream may be ready, a ping is due, or time is up: Ok, Late, Timeout
+   if a ping was not answered, or Lost. *)
+PROCEDURE Await(s: Handle): INTEGER;
+VAR clock: Time.Clock; now, until: Time.Instant; status, code, interest: INTEGER; late: BOOLEAN;
+
+  PROCEDURE Sooner(due: Time.Instant);
+  BEGIN IF Time.Expired(until, due) THEN until := due END
+  END Sooner;
+
+BEGIN
+  status := Ok; interest := Stream.Readable; late := Overdue(s); until := s.due;
+  IF LEN(s.out) > 0 THEN interest := Stream.Both END;
+  Time.Now(clock, now);
+  IF s.stuck THEN status := Lost
+  ELSIF (s.pings > 0) & Time.Expired(now, s.silentAt) THEN status := Timeout
+  ELSIF late THEN status := Late
+  ELSE
+    IF s.pings > 0 THEN Sooner(s.silentAt) END;
+    IF s.greeted & (s.options.keepAliveSeconds > 0) THEN Sooner(s.pingAt) END;
+    code := Stream.Await(s.events, s.stream, interest, Token, until);
+    IF (code # IO.Ok) & (code # Stream.TimedOut) THEN status := Lost END
+  END
+RETURN status
+END Await;
+
+(* Do what there is to do until the call has what it wants. Late at s.due, but input is
+   looked at once even then, and a message that is already coming in without a gap may
+   still complete. *)
+PROCEDURE Pump(s: Handle): INTEGER;
+VAR status, code, extra: INTEGER; late, looked: BOOLEAN;
+BEGIN
+  status := Ok; extra := Extra;
+  REPEAT
+    Beat(s); Drain(s); status := Digest(s);
+    IF (status = Ok) & ~Enough(s) THEN
+      late := Overdue(s);
+      IF late & looked & ((s.want # WantMessage) OR (P.Finish(s.reader) = P.Ok) OR (extra = 0)) THEN status := Late
+      ELSE
+        IF late THEN DEC(extra) END;
+        looked := TRUE; code := Fill(s);
+        IF code = IO.WouldBlock THEN status := Await(s)
+        ELSIF code # IO.Ok THEN status := Lost
+        END
+      END
+    END
+  UNTIL (status # Ok) OR Enough(s)
+RETURN status
+END Pump;
+
+(* Without waiting, notice a connection that ended while nobody used it. Takes in one
+   message at most, and nothing if one is waiting already. *)
+PROCEDURE Look(s: Handle): INTEGER;
+VAR status, code: INTEGER;
+BEGIN
+  s.want := WantMessage; status := Digest(s);
+  IF (status = Ok) & ~Enough(s) THEN
+    code := Fill(s);
+    IF code = IO.Ok THEN status := Digest(s)
+    ELSIF code # IO.WouldBlock THEN status := Lost
+    ELSIF (s.pings > 0) & Past(s.silentAt) THEN status := Timeout
+    END
+  END
+RETURN status
+END Look;
+
+(* ---- The life of a connection ---- *)
+
+(* Close the socket. What the system says about that changes nothing for anyone. *)
+PROCEDURE HangUp(s: Handle);
+VAR ignored: INTEGER;
+BEGIN
+  IF s.open THEN
+    s.open := FALSE; s.greeted := FALSE; IF Stream.IsProtected(s.stream) THEN ignored := Stream.ShutdownWrite(s.stream) END;
+    ignored := Stream.Close(s.stream); ignored := E.Close(s.events)
+  END
+END HangUp;
+
+(* The connection is over, because of reason. What has arrived stays, and so does
+   what was not acknowledged. *)
+PROCEDURE Die(s: Handle; reason: INTEGER): INTEGER;
+VAR k, item: Item; blank: BYTES; i: INTEGER;
+BEGIN
+  k := s.kept;
+  WHILE k # NIL DO
+    IF (k.end > 0) & (k.end <= s.written) THEN k.uncertain := TRUE END;
+    k.end := 0; k := k.next
+  END;
+  item := s.waiting; WHILE item # NIL DO item.id := 0; item := item.next END;
+  FOR i := 0 TO LEN(s.inUse) - 1 DO s.inUse[i] := {} END;
+  Drop(s, s.partial); s.partial := NIL; s.dropping := FALSE; s.had := 0;
+  s.out := blank; s.sent := 0; s.queued := 0; s.written := 0; s.wantEnd := 0; s.pings := 0; s.rest.count := 0;
+  HangUp(s)
+RETURN reason
+END Die;
+
+(* Drop the messages that the server will send again. *)
+PROCEDURE Forget(s: Handle);
+VAR item, next: Item;
+BEGIN
+  item := s.waiting; s.waiting := NIL; s.lastWaiting := NIL; s.waitingCount := 0; s.waitingBytes := 0;
+  WHILE item # NIL DO
+    next := item.next; item.next := NIL;
+    IF item.message.qos = 0 THEN Append(s, item) ELSE Drop(s, item) END;
+    item := next
+  END
+END Forget;
+
+(* Give the oldest message to the program. *)
+PROCEDURE Take(s: Handle; VAR m: Message);
+VAR item: Item;
+BEGIN
+  item := s.waiting; s.waiting := item.next; DEC(s.waitingCount); DEC(s.waitingBytes, Weight(item));
+  Unpack(item, m); s.had := item.id; Drop(s, item)
+END Take;
+
+PROCEDURE Release(s: Handle);
+  PROCEDURE ClearBlocks(list: Block);
+  VAR block: Block;
+  BEGIN WHILE list # NIL DO block := list; list := block.next; FREE(block) END
+  END ClearBlocks;
+  PROCEDURE Clear(list: Item);
+  VAR item: Item;
+  BEGIN WHILE list # NIL DO item := list; list := item.next; ClearBlocks(item.blocks); FREE(item) END
+  END Clear;
+BEGIN HangUp(s); Clear(s.kept); Clear(s.waiting); Clear(s.partial); Clear(s.spare); ClearBlocks(s.spareBlock); FREE(s)
+END Release;
+
+(* What TLS is to go by. *)
+PROCEDURE Trust(options: Options; VAR o: Stream.Options);
+BEGIN Stream.Defaults(o); o.roots := options.roots
+END Trust;
+
+(* Make TLS, and check that the server is s.address. Ok, NotSecure, Timeout or Lost. *)
+PROCEDURE Protect(s: Handle): INTEGER;
+VAR o: Stream.Options; status, code: INTEGER;
+BEGIN
+  Trust(s.options, o);
+  code := Stream.Secure(s.stream, s.address, o, 0); IF code = IO.Ok THEN code := Stream.Finish(s.stream) END;
+  WHILE code = IO.WouldBlock DO
+    code := Stream.Await(s.events, s.stream, Stream.Readable, Token, s.due); IF code = IO.Ok THEN code := Stream.Finish(s.stream) END
+  END;
+  IF code = IO.Ok THEN status := Ok ELSIF code = Stream.TimedOut THEN status := Timeout ELSE status := NotSecure; s.reason := Stream.Explain(s.stream) END
+RETURN status
+END Protect;
+
+(* Look the address up and connect, see DNS.Dial. With a password that must not leave
+   this machine only loopback addresses are tried, and PlainText means that there is
+   none. Authorities of the caller's own that could not be loaded are told before anything
+   is tried. *)
+PROCEDURE Reach(s: Handle): INTEGER;
+VAR o: Dial.Options; trust: Stream.Options; report: Dial.Report; tcp: TCP.Stream; status, code, ignored: INTEGER;
+BEGIN
+  status := CannotOpen; Trust(s.options, trust);
+  IF s.options.tls & (Stream.CheckRoots(trust, s.reason) # IO.Ok) THEN status := NotSecure
+  ELSIF S.FromHost(E.Create(s.events)) = IO.Ok THEN
+    Dial.Defaults(o); o.millis := s.options.timeoutMillis; IF s.options.longestMillis < o.millis THEN o.millis := s.options.longestMillis END; o.loopbackOnly := (LEN(s.options.password) > 0) & ~s.options.allowPlainPassword & ~s.options.tls;
+    o.lookup.servers := s.options.nameServers;
+    code := Dial.Connect(tcp, s.address, s.port, o, report);
+    IF code = Dial.Ok THEN
+      IF Stream.Plain(s.stream, tcp) # IO.Ok THEN status := NoMemory; ignored := TCP.Close(tcp); ignored := E.Close(s.events)
+      ELSE
+        (* The connection stands. If the system does not watch it, that is not the fault of the server. *)
+        s.open := TRUE; status := NoMemory;
+        IF Stream.Watch(s.events, s.stream, Stream.Writable, Token) = IO.Ok THEN status := Ok END;
+        IF (status = Ok) & s.options.tls THEN status := Protect(s) END
+      END
+    ELSE
+      ignored := E.Close(s.events);
+      IF code = Dial.NotAllowed THEN status := PlainText
+      ELSIF code = Dial.NoHost THEN
+        IF (report.lookup = DNS.InvalidName) OR (report.lookup = DNS.NotASCII) THEN status := InvalidAddress
+        ELSIF report.lookup = DNS.InvalidRange THEN status := InvalidRange
+        ELSE status := NoHost END
+      END
+    END
+  ELSE status := NoMemory END
+RETURN status
+END Reach;
+
+(* What the code of a CONNACK means [3.2.2.3]. *)
+PROCEDURE Welcome(s: Handle): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  CASE s.code OF
+    0: IF s.sessionPresent & s.options.cleanSession THEN status := Corrupt ELSE status := Ok END
+  | 1: status := Unsupported
+  | 2: status := BadClientId
+  | 3: status := Unavailable
+  | 4, 5: status := Denied
+  END
+RETURN status
+END Welcome;
+
+(* Open the connection and send login, the CONNECT packet. *)
+PROCEDURE Establish(s: Handle; login: BYTES): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  s.stuck := FALSE; s.reason := ""; s.sessionPresent := FALSE; s.got := FALSE;
+  ASSERT(P.SetLimit(s.reader, s.options.maxPacketBytes) = P.Ok);
+  Begin(s); status := Reach(s);
+  IF status = Ok THEN Queue(s, login); s.want := P.ConnAck; status := Pump(s) END;
+  IF status = Ok THEN status := Welcome(s) END;
+  IF status = Ok THEN s.greeted := TRUE
+  ELSE
+    IF status = Late THEN status := Timeout END;
+    s.sessionPresent := FALSE; status := Die(s, status)
+  END
+RETURN status
+END Establish;
+
+(* Pump for a call that ends the connection if it does not get its answer. *)
+PROCEDURE Answer(s: Handle; want: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  s.want := want; s.got := FALSE; s.wantEnd := s.queued; status := Pump(s);
+  IF status = Late THEN status := Timeout END;
+  IF status # Ok THEN status := Die(s, status) END;
+  s.want := WantNothing
+RETURN status
+END Answer;
+
+(* Send a packet, and wait until it is sent or answered. *)
+PROCEDURE Transfer(s: Handle; data: BYTES; want, id: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~s.open THEN status := Lost
+  ELSE
+    Begin(s); status := Look(s);
+    IF status # Ok THEN status := Die(s, status)
+    ELSE
+      IF id # 0 THEN s.lastPacket := id END;
+      Queue(s, data); s.wantId := id; status := Answer(s, want)
+    END
+  END
+RETURN status
+END Transfer;
+
+(* Put m into an item that holds nothing. FALSE without memory. *)
+PROCEDURE Keep(s: Handle; k: Item; m: Message): BOOLEAN;
+VAR all: ARRAY MaxPacked OF BYTE; topic: BYTES; part: Range; ok: BOOLEAN;
+BEGIN
+  k.message := m; topic := Text.Encode(m.topic); ok := TRUE;
+  IF LEN(topic) + LEN(m.payload) <= MaxPacked THEN
+    k.message.topic := ""; k.message.payload := Frozen(all, 0); k.topicSize := LEN(topic);
+    ASSERT(Load(topic, all, part)); ok := Pack(s, k, all, part);
+    ASSERT(Load(m.payload, all, part)); ok := ok & Pack(s, k, all, part)
+  END
+RETURN ok
+END Keep;
+
+(* Send a QoS 1 message, which is kept until the server acknowledges it. *)
+PROCEDURE Deliver(s: Handle; m: Message): INTEGER;
+VAR k: Item; data: BYTES; status, id: INTEGER;
+BEGIN
+  IF (s.keptCount >= s.options.maxKept) OR (s.keptCount >= Ids - 2) THEN status := NoSpace
+  ELSE
+    k := Fresh(s);
+    IF k = NIL THEN status := NoMemory
+    ELSIF ~Keep(s, k, m) THEN Drop(s, k); status := NoMemory
+    ELSE
+      id := NextId(s); k.id := id; s.lastPacket := id; INC(s.keptCount); INCL(s.ids[id DIV 64], id MOD 64);
+      IF s.kept = NIL THEN s.kept := k ELSE s.lastKept.next := k END;
+      s.lastKept := k;
+      IF ~s.open THEN status := Lost
+      ELSE
+        Begin(s); status := Look(s);
+        IF status # Ok THEN status := Die(s, status)
+        ELSE
+          ASSERT(Publication(s.options, m, id, FALSE, data) = Ok);
+          Queue(s, data); k.end := s.queued; status := Answer(s, P.PubAck)
+        END
+      END
+    END
+  END
+RETURN status
+END Deliver;
+
+(* Send all kept messages on a new connection. The time for connecting is over, and theirs begins.
+   Nothing of a clean session may be used again in another [3.1.2-6], so there they are
+   new messages. Otherwise identifiers stay, and DUP marks what may have arrived. *)
+PROCEDURE Resend(s: Handle): INTEGER;
+VAR k: Item; m: Message; data: BYTES; status, id: INTEGER;
+BEGIN
+  k := s.kept; status := Ok;
+  WHILE k # NIL DO
+    IF s.options.cleanSession THEN
+      id := NextId(s); EXCL(s.ids[k.id DIV 64], k.id MOD 64); INCL(s.ids[id DIV 64], id MOD 64); k.id := id; s.lastPacket := id
+    END;
+    Unpack(k, m); ASSERT(Publication(s.options, m, k.id, k.uncertain & ~s.options.cleanSession, data) = Ok);
+    Queue(s, data); k.end := s.queued; k := k.next
+  END;
+  IF s.kept # NIL THEN SetPeriod(s); status := Answer(s, P.PubAck) END
+RETURN status
+END Resend;
+
+(* Send DISCONNECT and wait for the server to close. Closing with input unread would
+   reset the connection, and the server might never see the DISCONNECT. *)
+PROCEDURE Farewell(s: Handle);
+VAR packet: ARRAY 2 OF BYTE; n, code, status: INTEGER; shut: BOOLEAN;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  ASSERT(P.Disconnect(packet, n) = P.Ok); Queue(s, BYTES(packet)); s.greeted := FALSE;
+  Begin(s); status := Ok;
+  WHILE status = Ok DO
+    Drain(s);
+    IF (LEN(s.out) = 0) & ~shut THEN shut := Stream.ShutdownWrite(s.stream) # IO.WouldBlock END;
+    code := Fill(s);
+    IF code = IO.WouldBlock THEN status := Await(s)
+    ELSIF code # IO.Ok THEN status := Lost
+    ELSIF Past(s.due) THEN status := Late
+    END
+  END
+END Farewell;
+END MQTT.

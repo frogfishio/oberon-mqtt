@@ -1,0 +1,136 @@
+MODULE Full;
+(* Messages that the system between client and server does not take whole. The server at port 2 of the stand-in holds 65536 bytes
+   and reads only what its script says. *)
+IMPORT MQTT, Small, TCP := Net.TCP, IO, IO.Console, Text, Time;
+
+CONST Size = 200000; Front = 9;   (* the bytes before the payload: 4 of the packet, 3 of the topic, 2 of the number *)
+
+VAR c: MQTT.Client; o: MQTT.Options; data: BYTES; clock: Time.Clock; start: Time.Instant;
+
+(* A server that takes the connection. The rest of the script comes after this. *)
+PROCEDURE Greet;
+CONST Connack = "\u{20}\u{2}\0\0"::bytes;
+BEGIN TCP.Script; TCP.Take; TCP.Say(BYTES(Connack))
+END Greet;
+
+PROCEDURE Open(timeout, longest, keep: INTEGER);
+BEGIN
+  MQTT.Defaults(o); o.timeoutMillis := timeout; o.longestMillis := longest; o.keepAliveSeconds := keep; ASSERT(MQTT.ConnectWith(c, "127.0.0.1", 2, o) = MQTT.Ok)
+END Open;
+
+(* The end of a call, printed if it is another one, and what it left. *)
+PROCEDURE Ends(status, want, unacknowledged: INTEGER): BOOLEAN;
+VAR same: BOOLEAN;
+BEGIN
+  same := (status = want) & (MQTT.Unacknowledged(c) = unacknowledged) & (MQTT.Uncertain(c) = 0) & (MQTT.Connected(c) = (want = MQTT.Ok));
+  IF ~same THEN ASSERT(Console.PrintLine("The call ended with: " + MQTT.Describe(status)) = IO.Ok); ASSERT(Console.PrintLine("Expected: " + MQTT.Describe(want)) = IO.Ok) END
+RETURN same
+END Ends;
+
+(* So many milliseconds went by on the clock of the test, and at most 100 more for all its looks at the connection. *)
+PROCEDURE Lasted(millis: INTEGER): BOOLEAN;
+VAR took: Time.Duration; same: BOOLEAN;
+BEGIN
+  ASSERT(Time.Since(clock, start, took)); same := (Time.InMilliseconds(took) >= millis) & (Time.InMilliseconds(took) <= millis + 100);
+  IF ~same THEN ASSERT(Console.PrintLine("It took " + (Text.FromInt(Time.InMilliseconds(took)) + (" ms, expected were " + Text.FromInt(millis)))) = IO.Ok) END
+RETURN same
+END Lasted;
+
+(* A server that reads nothing. A message that never left whole cannot have arrived. After 3 seconds the server hangs up, so that
+   a client that forgets that nothing moves ends with Lost. *)
+PROCEDURE Silent;
+BEGIN
+  Greet; TCP.Pause(3000); TCP.Hang; Open(300, MQTT.Unlimited, 0); ASSERT(Ends(MQTT.PublishBytes(c, "t", data, 1), MQTT.Timeout, 1)); ASSERT(TCP.Heard() = 0); MQTT.Close(c);
+  Greet; TCP.Pause(3000); TCP.Hang; Open(300, MQTT.Unlimited, 0); ASSERT(Ends(MQTT.PublishBytes(c, "t", data, 0), MQTT.Timeout, 0)); ASSERT(TCP.Heard() = 0); MQTT.Close(c)
+END Silent;
+
+(* An acknowledgement of a message that never left whole is a lie. *)
+PROCEDURE Liar;
+CONST Puback = "\u{40}\u{2}\0\u{1}"::bytes;
+BEGIN
+  Greet; TCP.Hear(100); TCP.Say(BYTES(Puback)); Open(2000, MQTT.Unlimited, 0);
+  ASSERT(Ends(MQTT.PublishBytes(c, "t", data, 1), MQTT.Corrupt, 1)); ASSERT(TCP.Heard() = 100); MQTT.Close(c)
+END Liar;
+
+(* A server that says something and hangs up at once. The client finds that it cannot write any more before it has read that. *)
+PROCEDURE Sudden;
+CONST Message = "\u{30}\u{5}\0\u{1}bhi"::bytes;
+VAR m: MQTT.Message;
+BEGIN
+  Greet; TCP.Hear(100); TCP.Say(BYTES(Message)); TCP.Hang; Open(2000, MQTT.Unlimited, 0);
+  ASSERT(Ends(MQTT.PublishBytes(c, "t", data, 1), MQTT.Lost, 1)); ASSERT(TCP.Heard() = 100);
+  ASSERT(MQTT.Receive(c, 0, m) = MQTT.Ok); (* what it said is still there *) ASSERT((m.topic = "b") & (m.payload = Text.Encode("hi"))); MQTT.Close(c)
+END Sudden;
+
+(* A server that takes no more until its own message is read: who has something to send must also wait for something to read.
+   Otherwise nothing happens before the time is up, and longestMillis makes that the end of the call. *)
+PROCEDURE Crossing;
+CONST Head = "\u{30}"::bytes; Topic = "\0\u{1}b"::bytes; Puback = "\u{40}\u{2}\0\u{1}"::bytes;
+VAR m: MQTT.Message; got: BYTES; length: ARRAY 3 OF BYTE; i: INTEGER;
+BEGIN
+  length[0] := 128 + (Size + 3) MOD 128; length[1] := 128 + (Size + 3) DIV 128 MOD 128; length[2] := (Size + 3) DIV 16384;
+  Greet; TCP.Hear(3); TCP.Say((BYTES(Head) + (BYTES(length) + BYTES(Topic))) + data); TCP.Hear(Size + Front - 3); TCP.Say(BYTES(Puback)); Open(2000, 2000, 0);
+  ASSERT(Ends(MQTT.PublishBytes(c, "t", data, 1), MQTT.Ok, 0)); ASSERT(TCP.Heard() = Size + Front);
+  got := TCP.Got(); ASSERT(LEN(got) = Size + Front); FOR i := 0 TO Size - 1 DO ASSERT(got[Front + i] = data[i]) END;
+  ASSERT(MQTT.Receive(c, 0, m) = MQTT.Ok); ASSERT((m.topic = "b") & (m.payload = data)); MQTT.Close(c)
+END Crossing;
+
+(* A server that takes ten pieces, each with a pause of 300 ms, and then the rest at once. There is another pause after the first
+   piece, and one before the rest. When they end, the client still has more than the system takes. *)
+PROCEDURE Pieces(first, last: INTEGER);
+CONST Step = 11000; Puback = "\u{40}\u{2}\0\u{1}"::bytes;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 1 TO 10 DO TCP.Hear(Step); IF i = 1 THEN TCP.Pause(first) END; TCP.Pause(300) END; TCP.Pause(last);
+  TCP.Hear(Size + Front - 10 * Step); TCP.Say(BYTES(Puback))
+END Pieces;
+
+PROCEDURE Send(want, unacknowledged: INTEGER): BOOLEAN;
+RETURN Ends(MQTT.PublishBytes(c, "t", data, 1), want, unacknowledged)
+END Send;
+
+(* What takes longer than timeoutMillis, but moves. *)
+PROCEDURE Slow;
+VAR pong: ARRAY 2 OF BYTE;
+BEGIN
+  pong[0] := 0D0H;
+  Greet; Pieces(0, 0); Open(2000, MQTT.Unlimited, 0); Time.Now(clock, start); ASSERT(Send(MQTT.Ok, 0)); (* slowly *) ASSERT(Lasted(3000)); ASSERT(TCP.Heard() = Size + Front); MQTT.Close(c);
+  (* A stall, so a ping goes behind the message. The server cannot answer it before it has taken the message. *)
+  Greet; Pieces(800, 0); Open(2000, MQTT.Unlimited, 1); Time.Now(clock, start); ASSERT(Send(MQTT.Ok, 0)); (* a ping behind it *) ASSERT(Lasted(3800)); MQTT.Close(c);
+  (* A ping before the message, and another behind it. When the first is answered, the second still has to leave. *)
+  Greet; TCP.Hear(2); TCP.Pause(800); TCP.Say(BYTES(pong)); Pieces(0, 0); Open(2000, MQTT.Unlimited, 1); Time.Sleep(600); ASSERT(MQTT.KeepAlive(c) = MQTT.Ok);
+  Time.Now(clock, start); ASSERT(Send(MQTT.Ok, 0)); (* pings before and behind *) ASSERT(Lasted(3800)); MQTT.Close(c);
+  (* The end that nothing moves. *)
+  Greet; Pieces(0, 1500); Open(2000, 3000, 0); Time.Now(clock, start); ASSERT(Send(MQTT.Timeout, 1)); (* longestMillis *) ASSERT(Lasted(3000)); MQTT.Close(c)
+END Slow;
+
+(* A server that takes a few bytes every 400 ms. At 1500 bytes a second the client goes on, since leastRate is 1024. At 500 it gives up at the
+   end of its second period; in the first one the system took much at once. *)
+PROCEDURE Rate;
+CONST Puback = "\u{40}\u{2}\0\u{1}"::bytes;
+
+  PROCEDURE Trickle(piece: INTEGER);
+  VAR i: INTEGER;
+  BEGIN Greet; FOR i := 1 TO 15 DO TCP.Hear(piece); TCP.Pause(400) END; TCP.Hear(Size + Front - 15 * piece); TCP.Say(BYTES(Puback))
+  END Trickle;
+BEGIN
+  Trickle(600); Open(2000, MQTT.Unlimited, 0); Time.Now(clock, start); ASSERT(Send(MQTT.Ok, 0)); (* fast enough *) ASSERT(Lasted(6000)); MQTT.Close(c);
+  Trickle(200); Open(2000, MQTT.Unlimited, 0); Time.Now(clock, start); ASSERT(Send(MQTT.Timeout, 1)); (* too slow *) ASSERT(Lasted(4000)); MQTT.Close(c)
+END Rate;
+
+(* The system refuses to wait for the connection. The server is not to blame. *)
+PROCEDURE Refused;
+BEGIN
+  Greet; TCP.Refuse; MQTT.Defaults(o); ASSERT(MQTT.ConnectWith(c, "127.0.0.1", 2, o) = MQTT.NoMemory); ASSERT(~MQTT.Connected(c) & (LEN(TCP.Got()) = 0)); MQTT.Close(c)
+END Refused;
+
+PROCEDURE Run*;
+VAR block: ARRAY 1000 OF BYTE; i, j, x: INTEGER;
+BEGIN
+  x := 1;
+  FOR i := 1 TO Size DIV LEN(block) DO
+    FOR j := 0 TO LEN(block) - 1 DO x := (x * 1103515245 + 12345) MOD 2147483648; block[j] := x DIV 65536 MOD 256 END; data := data + BYTES(block)
+  END;
+  Refused; Silent; Liar; Sudden; Crossing; Slow; Rate; Small.Run; Time.Take(FALSE)
+END Run;
+END Full.

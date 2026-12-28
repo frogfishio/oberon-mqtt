@@ -1,0 +1,91 @@
+MODULE Many;
+(* Messages in memory: of every size around the pieces in which they are held, and thousands of them. *)
+IMPORT MQTT, Peer, Time, Text, M := Bytes.Managed;
+
+CONST Kinds = 16; Thousands = 16; Words = "sixty characters of text, sixty characters of text, sixty ch";
+
+VAR c: MQTT.Client; o: MQTT.Options; clock: Time.Clock; start: Time.Instant; took: ARRAY 2 * Thousands OF INTEGER;
+
+(* With the topic, which is one byte, some of these fill a piece, some fall short of it by one, and some go one over. *)
+PROCEDURE Size(kind: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  CASE kind OF
+    0: n := 0 | 1: n := 1 | 2: n := 238 | 3: n := 239 | 4: n := 240 | 5: n := 478 | 6: n := 479 | 7: n := 480 | 8: n := 5000 | 9: n := 16384
+  | 10: n := 65534 | 11: n := 65535 | 12: n := 65536 | 13: n := 70000 | 14: n := 2 | 15: n := 300
+  END
+RETURN n
+END Size;
+
+PROCEDURE Payload(n: INTEGER): BYTES;
+VAR block: ARRAY 70000 OF BYTE; i: INTEGER; data: BYTES;
+BEGIN FOR i := 0 TO n - 1 DO block[i] := (7 * i + n) MOD 251 END; ASSERT(M.Freeze(block, n, data) = M.Ok)
+RETURN data
+END Payload;
+
+(* A PUBLISH to the topic a, at QoS 1 if id is not 0. *)
+PROCEDURE Packet(id: INTEGER; payload: BYTES): BYTES;
+VAR head: ARRAY 10 OF BYTE; n, rest: INTEGER; data: BYTES;
+BEGIN
+  head[0] := 48 + 2 * ORD(id > 0); n := 1; rest := 3 + LEN(payload); IF id > 0 THEN INC(rest, 2) END;
+  WHILE rest > 127 DO head[n] := 128 + rest MOD 128; rest := rest DIV 128; INC(n) END; head[n] := rest; INC(n);
+  head[n] := 0; head[n + 1] := 1; head[n + 2] := 97; INC(n, 3); IF id > 0 THEN head[n] := id DIV 256; head[n + 1] := id MOD 256; INC(n, 2) END;
+  ASSERT(M.Freeze(head, n, data) = M.Ok)
+RETURN data + payload
+END Packet;
+
+PROCEDURE Sizes;
+VAR m: MQTT.Message; i: INTEGER; all: BYTES;
+BEGIN
+  Peer.OpenWith(c, o); FOR i := 0 TO Kinds - 1 DO Peer.SayBytes(Packet(0, Payload(Size(i)))) END; Peer.Go;
+  FOR i := 0 TO Kinds - 1 DO ASSERT(Peer.Is(MQTT.Receive(c, 20000, m), MQTT.Ok)); ASSERT((m.topic = "a") & (m.payload = Payload(Size(i)))) END;
+  (* Kept, and sent again. The session is a clean one, so the identifiers are new. *)
+  Peer.Hang; Peer.Go;
+  FOR i := 0 TO Kinds - 1 DO ASSERT(Peer.Is(MQTT.PublishBytes(c, "a", Payload(Size(i)), 1), MQTT.Lost)); all := all + Packet(Kinds + 1 + i, Payload(Size(i))) END;
+  Peer.Greet("20 02 00 00"); Peer.Hear(LEN(all)); FOR i := 0 TO Kinds - 1 DO Peer.SayBytes(Peer.Hex("40 02 00") + Peer.Byte(Kinds + 1 + i)) END; Peer.Go;
+  ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Ok)); ASSERT(LEN(Peer.HeardBytes()) = 15); ASSERT(Peer.HeardBytes() = all); ASSERT(MQTT.Unacknowledged(c) = 0); MQTT.Close(c); Peer.Settle
+END Sizes;
+
+(* The time of 500 messages is over. *)
+PROCEDURE Note(k: INTEGER);
+VAR d: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, d)); took[k] := Time.InNanoseconds(d); Time.Now(clock, start)
+END Note;
+
+(* The shortest of four of these times. A busy moment makes some of them longer, but hardly all four. *)
+PROCEDURE Shortest(from: INTEGER): INTEGER;
+VAR k, least: INTEGER;
+BEGIN least := took[from]; FOR k := from + 1 TO from + 3 DO IF took[k] < least THEN least := took[k] END END
+RETURN least
+END Shortest;
+
+(* A message costs the same, however many there are: 500 of the last took about as long as 500 of the first. If each cost
+   more than the one before, it would be some ten times as long. Both are measured in the same run, so the speed of the
+   computer does not matter. *)
+PROCEDURE Level(count: INTEGER): BOOLEAN;
+VAR first, last: INTEGER;
+BEGIN first := Shortest(0); last := Shortest(count - 4)
+RETURN (last < 4 * first) & (first < 4 * last)
+END Level;
+
+PROCEDURE Growth;
+VAR m: MQTT.Message; i: INTEGER; all: BYTES;
+BEGIN
+  o.maxWaiting := 20000; o.maxKept := 20000; o.timeoutMillis := 60000;
+  FOR i := 1 TO 1000 DO all := all + Packet(0, Text.Encode(Words)) END;
+  Peer.OpenWith(c, o); Peer.Hear(9); FOR i := 1 TO Thousands DO Peer.SayBytes(all) END; Peer.Say("40 02 00 01"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Ok));
+  Time.Now(clock, start); FOR i := 1 TO 1000 * Thousands DO ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.Ok)); IF i MOD 500 = 0 THEN Note(i DIV 500 - 1) END END;
+  ASSERT(Level(2 * Thousands)); ASSERT(m.payload = Text.Encode(Words));
+  Peer.Hang; Peer.Go;
+  Time.Now(clock, start); FOR i := 1 TO 1000 * Thousands DO
+    ASSERT(Peer.Is(MQTT.Publish(c, "t", Words, 1), MQTT.Lost)); IF i MOD 500 = 0 THEN Note(i DIV 500 - 1); IF i >= 4000 THEN ASSERT(Level(i DIV 500)) END END
+  END;
+  ASSERT(MQTT.Unacknowledged(c) = 1000 * Thousands);
+  MQTT.Close(c); Peer.Settle
+END Growth;
+
+PROCEDURE Run*;
+BEGIN Peer.Defaults(o); Peer.Scene("Many.Sizes"); Sizes; Peer.Scene("Many.Growth"); Growth
+END Run;
+END Many.

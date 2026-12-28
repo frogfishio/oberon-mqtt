@@ -1,0 +1,56 @@
+MODULE Meanwhile;
+(* What the server did while nobody used the connection, noticed by the next call before a byte of it goes out. With a real connection
+   nobody can say when such a thing has arrived. The stand-in says it: TCP.Arrive. *)
+IMPORT MQTT, Small, TCP := Net.TCP;
+
+VAR c: MQTT.Client;
+
+(* A server that greets, and does the rest of the script while the client is not in a call. *)
+PROCEDURE Greet;
+BEGIN TCP.Script; TCP.Take; TCP.Say(Small.Hex("20 02 00 00")); TCP.Rest; TCP.Pause(200)
+END Greet;
+
+PROCEDURE Open;
+VAR o: MQTT.Options;
+BEGIN MQTT.Defaults(o); o.maxWaiting := 2; o.maxWaitingBytes := o.maxPacketBytes; ASSERT(MQTT.ConnectWith(c, "127.0.0.1", 2, o) = MQTT.Ok); TCP.Arrive
+END Open;
+
+(* The connection is over, nothing was sent, and so many messages are kept, none of which can have arrived. *)
+PROCEDURE Over(kept: INTEGER);
+BEGIN
+  ASSERT((MQTT.Uncertain(c) = 0) & (LEN(TCP.Got()) = 0)); (* nothing left *) ASSERT(~MQTT.Connected(c) & (MQTT.Unacknowledged(c) = kept)); MQTT.Close(c)
+END Over;
+
+(* The server says that no more comes. The system still takes bytes, so a client that does not look sends them. *)
+PROCEDURE Idle;
+VAR m: MQTT.Message; qos: INTEGER;
+BEGIN
+  FOR qos := 1 TO 0 BY -1 DO Greet; TCP.End; Open; ASSERT(MQTT.Publish(c, "t", "hi", qos) = MQTT.Lost); (* nobody there *) Over(qos) END;
+  Greet; TCP.End; Open; ASSERT(MQTT.KeepAlive(c) = MQTT.Lost); ASSERT(MQTT.KeepAlive(c) = MQTT.Lost); Over(0);
+  (* The first part of a message is no reason to stop. *)
+  Greet; TCP.Say(Small.Hex("30 05 00")); Open; ASSERT(MQTT.Publish(c, "t", "hi", 0) = MQTT.Ok); (* half a message *)
+  ASSERT((LEN(TCP.Got()) = 7) & (MQTT.Receive(c, 0, m) = MQTT.NoMessage) & MQTT.Connected(c)); MQTT.Close(c)
+END Idle;
+
+(* A message of many blocks that is there comes without waiting. *)
+PROCEDURE NoWait;
+CONST Size = 60000;
+VAR m: MQTT.Message; block: ARRAY Size OF BYTE;
+BEGIN
+  Greet; TCP.Say(Small.Hex("30 e3 d4 03 00 01 61")); TCP.Say(BYTES(block)); Open;
+  ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "a") & (LEN(m.payload) = Size)); (* without waiting *) ASSERT(MQTT.Receive(c, 0, m) = MQTT.NoMessage); MQTT.Close(c)
+END NoWait;
+
+(* Two messages may wait for the program, and here are four. A call that does not ask for them leaves the rest where they are. *)
+PROCEDURE Unread;
+VAR m: MQTT.Message; i: INTEGER;
+BEGIN
+  Greet; FOR i := 1 TO 4 DO TCP.Say(Small.Hex("30 03 00 01 61")) END; Open;
+  FOR i := 1 TO 4 DO ASSERT(MQTT.KeepAlive(c) = MQTT.Ok); ASSERT(MQTT.Publish(c, "t", "", 0) = MQTT.Ok) END;
+  FOR i := 1 TO 4 DO ASSERT(MQTT.Receive(c, 0, m) = MQTT.Ok) END; ASSERT(MQTT.Receive(c, 0, m) = MQTT.NoMessage); MQTT.Close(c)
+END Unread;
+
+PROCEDURE Run*;
+BEGIN Idle; NoWait; Unread
+END Run;
+END Meanwhile.

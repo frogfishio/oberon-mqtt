@@ -1,0 +1,152 @@
+MODULE Calls;
+(* What each call sends, byte by byte, and what it makes of every answer. *)
+IMPORT MQTT, Peer, Text;
+
+CONST Hi = "32 07 00 01 74 00 07 68 69";   (* t: hi, QoS 1, identifier 7 *)
+
+VAR c: MQTT.Client;
+
+PROCEDURE Hello;
+VAR o: MQTT.Options; none: MQTT.Client;
+BEGIN
+  Peer.Greet("20 02 00 00"); Peer.Go; ASSERT(Peer.Is(MQTT.Connect(c, "localhost", Peer.port, "c"), MQTT.Ok));
+  ASSERT(Peer.Heard("10 0d 00 04 4d 51 54 54 04 02 00 3c 00 01 63"));
+  ASSERT(MQTT.Connected(c) & ~MQTT.SessionPresent(c)); ASSERT(Peer.Is(MQTT.Connect(c, "localhost", Peer.port, "c"), MQTT.Busy));
+  ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Busy)); Peer.Shut(c, ""); ASSERT(~MQTT.Connected(c));
+  (* Everything there is, with the bytes written out by hand. *)
+  MQTT.Defaults(o); o.clientId := "c"; o.cleanSession := FALSE; o.keepAliveSeconds := 300; o.user := "\u{E9}"; o.password := "pw";
+  o.will.topic := "w/t"; o.will.payload := BYTES("gone"::bytes); o.will.qos := 1; o.will.retain := TRUE;
+  Peer.Accept; Peer.Hear(34); Peer.Say("20 02 01 00"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.ConnectWith(c, "127.0.0.1", Peer.port, o), MQTT.Ok));
+  ASSERT(Peer.Heard("10 20 00 04 4d 51 54 54 04 ec 01 2c 00 01 63 00 03 77 2f 74 00 04 67 6f 6e 65 00 02 c3 a9 00 02 70 77"));
+  ASSERT(MQTT.SessionPresent(c)); Peer.Shut(c, "");
+  MQTT.Close(none); ASSERT(~MQTT.SessionPresent(none) & (MQTT.Unacknowledged(none) = 0) & (MQTT.Uncertain(none) = 0))
+END Hello;
+
+PROCEDURE Refused(code: STRING; status: INTEGER);
+BEGIN
+  Peer.Scene("Calls.Refused, " + code);
+  Peer.Greet("20 02 00 " + code); Peer.Hang; Peer.Go;
+  ASSERT(Peer.Is(MQTT.Connect(c, "127.0.0.1", Peer.port, "c"), status)); ASSERT(~MQTT.Connected(c));
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Closed))
+END Refused;
+
+PROCEDURE Publishing;
+VAR m: MQTT.Message;
+BEGIN
+  Peer.Open(c);
+  Peer.Hear(7); Peer.Hear(9); Peer.Say("40 02 00 01"); Peer.Hear(9); Peer.Say("40 02 00 02"); Peer.Hear(7); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 0), MQTT.Ok)); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Ok));
+  ASSERT(MQTT.PublishRetained(c, "t", "hi", 1) = MQTT.Ok);
+  (* Send uses all fields but repeated. *)
+  m.topic := "t"; m.payload := BYTES("hi"::bytes); m.retain := TRUE; m.repeated := TRUE; ASSERT(Peer.Is(MQTT.Send(c, m), MQTT.Ok));
+  ASSERT(Peer.Heard("30 05 00 01 74 68 69")); ASSERT(Peer.Heard("32 07 00 01 74 00 01 68 69"));
+  ASSERT(Peer.Heard("33 07 00 01 74 00 02 68 69")); ASSERT(Peer.Heard("31 05 00 01 74 68 69"));
+  (* Refused before anything is sent, and nothing is kept. *)
+  ASSERT(Peer.Is(MQTT.Publish(c, "t/#", "hi", 1), MQTT.Syntax)); ASSERT(Peer.Is(MQTT.Publish(c, "", "hi", 0), MQTT.Syntax));
+  ASSERT(Peer.Is(MQTT.Publish(c, "a\0b", "hi", 0), MQTT.Syntax)); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 2), MQTT.Unsupported));
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 3), MQTT.InvalidRange)); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", -1), MQTT.InvalidRange));
+  ASSERT(MQTT.Unacknowledged(c) = 0); Peer.Shut(c, "")
+END Publishing;
+
+PROCEDURE Subscribing;
+VAR granted: INTEGER; m: MQTT.Message;
+BEGIN
+  Peer.Open(c); granted := 7;
+  Peer.Hear(10); Peer.Say("90 03 00 01 01"); Peer.Hear(10); Peer.Say("90 03 00 02 00"); Peer.Hear(10); Peer.Say("90 03 00 03 80");
+  Peer.Hear(9); Peer.Say(Hi + "b0 02 00 04"); Peer.Go;
+  ASSERT((MQTT.Subscribe(c, "a/#", 1, granted) = MQTT.Ok) & (granted = 1));
+  ASSERT((MQTT.Subscribe(c, "a/+", 1, granted) = MQTT.Ok) & (granted = 0)); granted := 7;
+  ASSERT((MQTT.Subscribe(c, "b/c", 0, granted) = MQTT.Denied) & (granted = 7));
+  (* A message that comes before the answer waits. *)
+  ASSERT(Peer.Is(MQTT.Unsubscribe(c, "a/#"), MQTT.Ok));
+  ASSERT(Peer.Heard("82 08 00 01 00 03 61 2f 23 01")); ASSERT(Peer.Heard("82 08 00 02 00 03 61 2f 2b 01"));
+  ASSERT(Peer.Heard("82 08 00 03 00 03 62 2f 63 00")); ASSERT(Peer.Heard("a2 07 00 04 00 03 61 2f 23"));
+  ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "t"));
+  ASSERT(Peer.Is(MQTT.Subscribe(c, "a#", 1, granted), MQTT.Syntax)); ASSERT(Peer.Is(MQTT.Unsubscribe(c, "#/a"), MQTT.Syntax));
+  ASSERT(Peer.Is(MQTT.Subscribe(c, "a", 2, granted), MQTT.Unsupported)); ASSERT(granted = 7); Peer.Shut(c, "")
+END Subscribing;
+
+(* The server hears the acknowledgement of a message at the next Receive, not before. *)
+PROCEDURE Acknowledging;
+VAR m, old: MQTT.Message; text: STRING;
+BEGIN
+  Peer.Open(c); Peer.Say(Hi + "3b 06 00 01 74 00 08 ff 31 04 00 01 74 21" + "32 05 00 01 74 00 09"); Peer.Hear(9); Peer.Say("40 02 00 01"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Receive(c, 2000, m), MQTT.Ok));
+  ASSERT((m.topic = "t") & (m.qos = 1) & ~m.retain & ~m.repeated & (MQTT.AsText(m, text) = MQTT.Ok) & (text = "hi"));
+  (* Neither KeepAlive nor Publish acknowledges it. *)
+  ASSERT(Peer.Is(MQTT.KeepAlive(c), MQTT.Ok)); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Ok)); ASSERT(Peer.Heard("32 07 00 01 74 00 01 68 69"));
+  Peer.Hear(4); Peer.Go; ASSERT(Peer.Is(MQTT.Receive(c, 2000, m), MQTT.Ok)); ASSERT(Peer.Heard("40 02 00 07"));
+  ASSERT(m.retain & m.repeated & (m.qos = 1)); ASSERT((MQTT.AsText(m, text) = MQTT.NotText) & (text = "hi"));
+  Peer.Hear(8); Peer.Go;
+  ASSERT((MQTT.Receive(c, 2000, m) = MQTT.Ok) & (m.qos = 0) & m.retain); ASSERT((MQTT.Receive(c, 2000, m) = MQTT.Ok) & (LEN(m.payload) = 0));
+  ASSERT(Peer.Is(MQTT.Acknowledge(c), MQTT.Ok)); ASSERT(Peer.Heard("40 02 00 08 40 02 00 09"));
+  ASSERT(Peer.Is(MQTT.Acknowledge(c), MQTT.Ok));
+  (* NoMessage leaves m alone. The last message is not acknowledged by Close. *)
+  old := m; ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.NoMessage)); ASSERT(m.topic = old.topic);
+  Peer.Say(Hi); Peer.Go; ASSERT(Peer.Is(MQTT.Receive(c, 2000, m), MQTT.Ok)); Peer.Shut(c, "")
+END Acknowledging;
+
+(* The same identifier again: a repeat that is read while the program has the message is
+   not given twice, and after the acknowledgement it is a message again. *)
+PROCEDURE Repeats;
+VAR m: MQTT.Message;
+BEGIN
+  Peer.Open(c); Peer.Say(Hi + "3a 07 00 01 74 00 07 68 69" + "32 05 00 01 75 00 08");
+  Peer.Hear(9); Peer.Say("40 02 00 01"); Peer.Hear(4); Peer.Say(Hi); Peer.Go;
+  ASSERT((MQTT.Receive(c, 2000, m) = MQTT.Ok) & (m.topic = "t")); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Ok));
+  ASSERT((MQTT.Receive(c, 2000, m) = MQTT.Ok) & (m.topic = "u"));
+  ASSERT((MQTT.Receive(c, 2000, m) = MQTT.Ok) & (m.topic = "t"));
+  ASSERT(Peer.Heard("32 07 00 01 74 00 01 68 69")); ASSERT(Peer.Heard("40 02 00 07")); Peer.Shut(c, "40 02 00 08")
+END Repeats;
+
+PROCEDURE Options;
+VAR o, good: MQTT.Options;
+
+  PROCEDURE Refuse(address: STRING; port, status: INTEGER);
+  BEGIN ASSERT(Peer.Is(MQTT.ConnectWith(c, address, port, o), status)); ASSERT(~MQTT.Connected(c)); o := good
+  END Refuse;
+
+BEGIN
+  Peer.Defaults(good); o := good;
+  Refuse("example org", 1883, MQTT.InvalidAddress); Refuse("192.0.2.300", 1883, MQTT.InvalidAddress); Refuse("", 1883, MQTT.InvalidAddress); Refuse("127.0.0.1", 0, MQTT.InvalidAddress); Refuse("127.0.0.1", 65536, MQTT.InvalidAddress);
+  o.timeoutMillis := 0; Refuse("::1", 1, MQTT.InvalidRange); o.keepAliveSeconds := 65536; Refuse("::1", 1, MQTT.InvalidRange);
+  o.leastRate := 0; Refuse("::1", 1, MQTT.InvalidRange); o.leastRate := 1000000001; Refuse("::1", 1, MQTT.InvalidRange); o.longestMillis := 0; Refuse("::1", 1, MQTT.InvalidRange);
+  o.keepAliveSeconds := -1; Refuse("::1", 1, MQTT.InvalidRange); o.maxPacketBytes := 0; Refuse("::1", 1, MQTT.InvalidRange);
+  o.maxPacketBytes := 268435456; o.maxWaitingBytes := 268435456; Refuse("::1", 1, MQTT.InvalidRange);
+  o.maxWaiting := 0; Refuse("::1", 1, MQTT.InvalidRange); o.maxWaitingBytes := o.maxPacketBytes - 1; Refuse("::1", 1, MQTT.InvalidRange);
+  o.maxKept := 0; Refuse("::1", 1, MQTT.InvalidRange); o.cleanSession := FALSE; o.clientId := ""; Refuse("::1", 1, MQTT.InvalidRange);
+  o.password := "p"; Refuse("::1", 1, MQTT.InvalidRange); o.will.qos := 1; Refuse("::1", 1, MQTT.InvalidRange);
+  o.will.retain := TRUE; Refuse("::1", 1, MQTT.InvalidRange); o.will.payload := BYTES("x"::bytes); Refuse("::1", 1, MQTT.InvalidRange);
+  o.will.topic := "#"; Refuse("::1", 1, MQTT.Syntax); o.will.topic := "w"; o.will.qos := 2; Refuse("::1", 1, MQTT.Unsupported);
+  o.clientId := "a\0"; Refuse("::1", 1, MQTT.Syntax); o.user := "\0"; Refuse("::1", 1, MQTT.Syntax);
+  ASSERT(Text.Repeat("x", 65536, o.clientId)); Refuse("::1", 1, MQTT.TooLarge);
+  (* Nothing listens at these addresses, but the password must be refused before that matters. 0.0.0.0 is this computer and comes
+     first: a client that forgets the rule fails there, and never asks another one. *)
+  good.user := "u"; good.password := "p"; good.timeoutMillis := 100; o := good;
+  Refuse("0.0.0.0", 1, MQTT.PlainText); Refuse("192.0.2.1", 1883, MQTT.PlainText); Refuse("::ffff:192.0.2.1", 1883, MQTT.PlainText); Refuse("::2", 1883, MQTT.PlainText);
+  Refuse("::1", 1, MQTT.CannotOpen); Refuse("::ffff:127.0.0.1", 1, MQTT.CannotOpen); ASSERT(~MQTT.Connected(c))
+END Options;
+
+PROCEDURE Values;
+VAR status: INTEGER; copy: MQTT.Client; m: MQTT.Message; granted: INTEGER;
+BEGIN
+  Peer.Open(c); copy := c; ASSERT(MQTT.Connected(copy)); Peer.Shut(c, "");
+  ASSERT(~MQTT.Connected(copy)); ASSERT(Peer.Is(MQTT.Publish(copy, "t", "", 0), MQTT.Closed)); ASSERT(Peer.Is(MQTT.Receive(copy, 0, m), MQTT.Closed));
+  ASSERT(Peer.Is(MQTT.Subscribe(copy, "t", 0, granted), MQTT.Closed)); ASSERT(Peer.Is(MQTT.Unsubscribe(copy, "t"), MQTT.Closed));
+  ASSERT(Peer.Is(MQTT.Acknowledge(copy), MQTT.Closed)); ASSERT(Peer.Is(MQTT.KeepAlive(copy), MQTT.Closed)); ASSERT(Peer.Is(MQTT.Reconnect(copy), MQTT.Closed));
+  Peer.Open(c); ASSERT(~MQTT.Connected(copy)); MQTT.Close(copy); ASSERT(MQTT.Connected(c));
+  ASSERT(Peer.Is(MQTT.Receive(c, -1, m), MQTT.InvalidRange)); Peer.Shut(c, "");
+  ASSERT(MQTT.Matches("+/b/#", "a/b") & ~MQTT.Matches("#", "$SYS/x") & ~MQTT.Matches("a", "a+") & ~MQTT.Matches("\u{E9}", "e"));
+  FOR status := 0 TO 26 DO
+    ASSERT((MQTT.Describe(status) = "This is not an MQTT status.") = (status = 9) OR (status = 11) OR (status = 13) OR (status = 15) OR (status = 16))
+  END
+END Values;
+
+PROCEDURE Run*;
+BEGIN
+  Peer.Scene("Calls.Hello"); Hello; Peer.Scene("Calls.Publishing"); Publishing; Peer.Scene("Calls.Subscribing"); Subscribing; Peer.Scene("Calls.Acknowledging"); Acknowledging; Peer.Scene("Calls.Repeats"); Repeats; Peer.Scene("Calls.Options"); Options; Peer.Scene("Calls.Values"); Values;
+  Refused("01", MQTT.Unsupported); Refused("02", MQTT.BadClientId); Refused("03", MQTT.Unavailable);
+  Refused("04", MQTT.Denied); Refused("05", MQTT.Denied)
+END Run;
+END Calls.

@@ -1,0 +1,68 @@
+MODULE Small;
+(* Small messages, and every byte the client sends for them. The server is the one at port 2 of the stand-in. *)
+IMPORT MQTT, TCP := Net.TCP;
+
+VAR c: MQTT.Client; o: MQTT.Options;
+
+(* The bytes of "32 07 00". *)
+PROCEDURE Hex*(text: STRING): BYTES;
+VAR i: INTEGER; block: ARRAY 1 OF BYTE; data: BYTES;
+
+  PROCEDURE Value(c: CHAR): INTEGER;
+  RETURN ORD(c) - 48 - 39 * ORD(c >= "a")
+  END Value;
+BEGIN
+  FOR i := 0 TO LEN(text) - 2 BY 3 DO block[0] := 16 * Value(text[i]) + Value(text[i + 1]); data := data + BYTES(block) END
+RETURN data
+END Hex;
+
+(* A server that answers CONNECT with this. The rest of the script comes after it. What the client sent before is not in Got. *)
+PROCEDURE Greet(answer: STRING);
+BEGIN TCP.Script; TCP.Take; TCP.Say(Hex(answer))
+END Greet;
+
+PROCEDURE Open;
+BEGIN ASSERT(MQTT.ConnectWith(c, "127.0.0.1", 2, o) = MQTT.Ok)
+END Open;
+
+(* A program that never waits must acknowledge as well: each Receive sends it for the message before, and nothing else does. *)
+PROCEDURE Polling;
+VAR m: MQTT.Message;
+BEGIN
+  MQTT.Defaults(o); Greet("20 02 00 00"); TCP.Say(Hex("32 05 00 01 61 00 07 32 05 00 01 62 00 08")); Open;
+  ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "a")); ASSERT(MQTT.KeepAlive(c) = MQTT.Ok); ASSERT(LEN(TCP.Got()) = 0);
+  ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "b")); ASSERT(TCP.Got() = Hex("40 02 00 07")); (* polled *)
+  ASSERT(MQTT.Receive(c, 0, m) = MQTT.NoMessage); ASSERT(TCP.Got() = Hex("40 02 00 07 40 02 00 08")); MQTT.Close(c)
+END Polling;
+
+(* The memory of a message is used again for the next one. The first may have arrived and goes out again with DUP. The second never left,
+   so nothing of that may stick to it. *)
+PROCEDURE Again;
+BEGIN
+  MQTT.Defaults(o); o.cleanSession := FALSE; o.clientId := "c";
+  Greet("20 02 00 00"); TCP.Hear(9); TCP.Hang; Open; ASSERT(MQTT.Publish(c, "t", "hi", 1) = MQTT.Lost); ASSERT(MQTT.Uncertain(c) = 1);
+  Greet("20 02 01 00"); TCP.Hear(9); TCP.Say(Hex("40 02 00 01")); TCP.Hang; ASSERT(MQTT.Reconnect(c) = MQTT.Ok); ASSERT(TCP.Got() = Hex("3a 07 00 01 74 00 01 68 69"));
+  ASSERT(MQTT.Publish(c, "t", "yo", 1) = MQTT.Lost); ASSERT((MQTT.Unacknowledged(c) = 1) & (MQTT.Uncertain(c) = 0)); (* it never left *)
+  Greet("20 02 01 00"); TCP.Hear(9); TCP.Say(Hex("40 02 00 02")); ASSERT(MQTT.Reconnect(c) = MQTT.Ok); ASSERT(TCP.Got() = Hex("32 07 00 01 74 00 02 79 6f")); MQTT.Close(c)
+END Again;
+
+(* All 65535 identifiers are used, and then the first one again, since its message was acknowledged. Those of SUBSCRIBE and UNSUBSCRIBE
+   come from the same row. A client that never gave one back would find the 65534 free, which SUBSCRIBE had. *)
+PROCEDURE Around;
+CONST Many = 65533;
+VAR i, granted: INTEGER; answer: ARRAY 4 OF BYTE; answers: BYTES;
+BEGIN
+  MQTT.Defaults(o); o.cleanSession := FALSE; o.clientId := "c"; o.maxKept := Many; Greet("20 02 00 00"); TCP.Hang; Open;
+  answer[0] := 40H; answer[1] := 2;
+  FOR i := 1 TO Many DO ASSERT(MQTT.Publish(c, "t", "", 1) = MQTT.Lost); answer[2] := i DIV 256; answer[3] := i MOD 256; answers := answers + BYTES(answer) END;
+  ASSERT(MQTT.Unacknowledged(c) = Many);
+  Greet("20 02 01 00"); TCP.Hear(7 * Many); TCP.Say(answers); TCP.Hear(8); TCP.Say(Hex("90 03 ff fe 01")); TCP.Hear(7); TCP.Say(Hex("b0 02 ff ff"));
+  TCP.Hear(7); TCP.Say(Hex("40 02 00 01"));
+  ASSERT(MQTT.Reconnect(c) = MQTT.Ok); ASSERT(MQTT.Unacknowledged(c) = 0); ASSERT((MQTT.Subscribe(c, "t", 1, granted) = MQTT.Ok) & (granted = 1)); ASSERT(MQTT.Unsubscribe(c, "t") = MQTT.Ok);
+  ASSERT(MQTT.Publish(c, "t", "", 1) = MQTT.Ok); (* the first identifier again *) MQTT.Close(c)
+END Around;
+
+PROCEDURE Run*;
+BEGIN Polling; Again; Around
+END Run;
+END Small.

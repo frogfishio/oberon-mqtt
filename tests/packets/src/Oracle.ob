@@ -1,0 +1,204 @@
+MODULE Oracle;
+(* A second reader of what an MQTT 3.1.1 server sends, and a second judge of names. Written from the OASIS standard
+   of 29 October 2014; the numbers in brackets are those of its sections and conformance statements. It shares
+   nothing with the library: it has the whole input at hand, where the library reads any piece of it.
+
+   A trace describes the packets. Each ends with "." if it is complete:
+   C<present><code>  P<dup><qos><retain>:<id>:<topic>:<payload>  A<id>  S<id>:<codes>  U<id>  R
+   with topics, payloads and codes in hex. The place of a failure is the offset of the byte where it can first be
+   noticed. *)
+
+CONST Size* = 4096;
+      Ok = 0; TooLarge = 4; Truncated = 5; Corrupt = 6; Unsupported = 7;   (* as in MQTT.Packet *)
+      Slash = 47; Plus = 43; Hash = 35; Dollar = 36;
+
+TYPE Block* = ARRAY Size OF BYTE;
+
+VAR data, trace: Block; used, at, size, status: INTEGER;
+
+(* ---- Names [4.7], [1.5.3]. Each looks at data[first..stop). ---- *)
+
+(* UTF-8 in its shortest form, without surrogates and without U+0000. *)
+PROCEDURE GoodText*(data: Block; first, stop: INTEGER): BOOLEAN;
+VAR b, more, code, least: INTEGER; good: BOOLEAN;
+BEGIN
+  good := stop - first <= 65535;
+  WHILE good & (first < stop) DO
+    b := data[first]; INC(first);
+    IF b < 128 THEN more := 0; code := b; least := 1
+    ELSIF b DIV 32 = 6 THEN more := 1; code := b MOD 32; least := 128
+    ELSIF b DIV 16 = 14 THEN more := 2; code := b MOD 16; least := 2048
+    ELSIF b DIV 8 = 30 THEN more := 3; code := b MOD 8; least := 65536
+    ELSE good := FALSE; more := 0; code := 0; least := 0
+    END;
+    WHILE good & (more > 0) DO
+      IF first = stop THEN good := FALSE
+      ELSIF data[first] DIV 64 # 2 THEN good := FALSE
+      ELSE code := 64 * code + data[first] MOD 64; INC(first); DEC(more)
+      END
+    END;
+    good := good & (code >= least) & (code <= 10FFFFH) & ((code < 0D800H) OR (code > 0DFFFH))
+  END
+RETURN good
+END GoodText;
+
+PROCEDURE Has(data: Block; first, stop, b: INTEGER): BOOLEAN;
+BEGIN WHILE (first < stop) & (data[first] # b) DO INC(first) END
+RETURN first < stop
+END Has;
+
+PROCEDURE GoodTopic*(data: Block; first, stop: INTEGER): BOOLEAN;
+RETURN (first < stop) & GoodText(data, first, stop) & ~Has(data, first, stop, Plus) & ~Has(data, first, stop, Hash)
+END GoodTopic;
+
+(* Where the level that begins at first ends. *)
+PROCEDURE Level(data: Block; first, stop: INTEGER): INTEGER;
+BEGIN WHILE (first < stop) & (data[first] # Slash) DO INC(first) END
+RETURN first
+END Level;
+
+PROCEDURE GoodFilter*(data: Block; first, stop: INTEGER): BOOLEAN;
+VAR end: INTEGER; good: BOOLEAN;
+BEGIN
+  good := (first < stop) & GoodText(data, first, stop);
+  WHILE good & (first <= stop) DO
+    end := Level(data, first, stop);
+    IF (end = first + 1) & (data[first] = Hash) THEN good := end = stop
+    ELSIF ~((end = first + 1) & (data[first] = Plus)) THEN good := ~Has(data, first, end, Plus) & ~Has(data, first, end, Hash)
+    END;
+    first := end + 1
+  END
+RETURN good
+END GoodFilter;
+
+(* Level by level from the front, with a call for the rest. A position after stop means that no level is left. *)
+PROCEDURE Rest(filter: Block; f, fStop: INTEGER; topic: Block; t, tStop: INTEGER): BOOLEAN;
+VAR fEnd, tEnd, i: INTEGER; same: BOOLEAN;
+BEGIN
+  IF f > fStop THEN same := t > tStop
+  ELSE
+    fEnd := Level(filter, f, fStop);
+    IF (fEnd = f + 1) & (filter[f] = Hash) THEN same := TRUE                       (* also no level at all *)
+    ELSIF t > tStop THEN same := FALSE
+    ELSE
+      tEnd := Level(topic, t, tStop); same := (fEnd = f + 1) & (filter[f] = Plus);
+      IF ~same & (fEnd - f = tEnd - t) THEN
+        i := 0; WHILE (f + i < fEnd) & (filter[f + i] = topic[t + i]) DO INC(i) END; same := f + i = fEnd
+      END;
+      same := same & Rest(filter, fEnd + 1, fStop, topic, tEnd + 1, tStop)
+    END
+  END
+RETURN same
+END Rest;
+
+PROCEDURE Matches*(filter: Block; fStop: INTEGER; topic: Block; tStop: INTEGER): BOOLEAN;
+VAR hidden: BOOLEAN;
+BEGIN
+  hidden := (topic[0] = Dollar) & ((filter[0] = Plus) OR (filter[0] = Hash));      (* [4.7.2-1] *)
+RETURN GoodFilter(filter, 0, fStop) & GoodTopic(topic, 0, tStop) & ~hidden & Rest(filter, 0, fStop, topic, 0, tStop)
+END Matches;
+
+(* ---- What a server sends ---- *)
+
+PROCEDURE Put(c: INTEGER);
+BEGIN trace[size] := c; INC(size)
+END Put;
+
+PROCEDURE PutHex(b: INTEGER);
+CONST Digits = "0123456789abcdef"::bytes;
+BEGIN Put(Digits[b DIV 16]); Put(Digits[b MOD 16])
+END PutHex;
+
+PROCEDURE PutNumber(n: INTEGER);
+BEGIN IF n >= 10 THEN PutNumber(n DIV 10) END; Put(48 + n MOD 10)
+END PutNumber;
+
+(* The next byte, or 0 after a failure. *)
+PROCEDURE Byte(): INTEGER;
+VAR b: INTEGER;
+BEGIN
+  b := 0;
+  IF status = Ok THEN IF at < used THEN b := data[at]; INC(at) ELSE status := Truncated END END
+RETURN b
+END Byte;
+
+(* The byte just read shows that something is wrong. *)
+PROCEDURE Fail(bad: BOOLEAN; why: INTEGER);
+BEGIN IF bad & (status = Ok) THEN DEC(at); status := why END
+END Fail;
+
+PROCEDURE Number(): INTEGER;
+VAR high: INTEGER;
+BEGIN high := Byte()
+RETURN 256 * high + Byte()
+END Number;
+
+PROCEDURE Identifier(): INTEGER;
+VAR n: INTEGER;
+BEGIN n := Number(); Fail(n = 0, Corrupt)
+RETURN n
+END Identifier;
+
+PROCEDURE Known(kind: INTEGER): BOOLEAN;
+RETURN (kind = 2) OR (kind = 4) OR (kind = 5) OR (kind = 6) OR (kind = 7) OR (kind = 9) OR (kind = 11) OR (kind = 13)
+END Known;
+
+PROCEDURE Packet(limit: INTEGER);
+VAR kind, flags, dup, qos, retain, length, i, c, unit, end, present, n, topic, stop, id: INTEGER; good: BOOLEAN;
+BEGIN
+  c := Byte(); kind := c DIV 16; flags := c MOD 16; dup := flags DIV 8; qos := flags DIV 2 MOD 4; retain := flags MOD 2;
+  IF kind = 3 THEN
+    Fail((qos = 3) OR (qos = 0) & (dup = 1), Corrupt); Fail(qos = 2, Unsupported)  (* [3.3.1-4] [3.3.1-2] *)
+  ELSE
+    Fail(~Known(kind) OR (flags # 2 * ORD(kind = 6)), Corrupt); Fail((kind >= 5) & (kind <= 7), Unsupported)
+  END;
+  i := 0; unit := 1; length := 0;                                                  (* [2.2.3] *)
+  REPEAT c := Byte(); INC(length, c MOD 128 * unit); unit := 128 * unit; INC(i); Fail((i = 4) & (c >= 128), Corrupt)
+  UNTIL (c < 128) OR (status # Ok);
+  CASE kind OF
+    2, 4, 11: good := length = 2
+  | 9: good := length >= 3
+  | 13: good := length = 0
+  | 3: good := length >= 3 + 2 * qos
+  ELSE good := TRUE
+  END;
+  Fail(~good, Corrupt); Fail(length > limit, TooLarge); end := at + length;
+  IF status = Ok THEN
+    IF kind = 2 THEN
+      present := Byte(); Fail(present > 1, Corrupt); c := Byte(); Fail((c > 5) OR (c > 0) & (present = 1), Corrupt);   (* [3.2.2-4] *)
+      IF status = Ok THEN Put(ORD("C")); Put(48 + present); Put(48 + c) END
+    ELSIF kind = 13 THEN Put(ORD("R"))
+    ELSIF kind # 3 THEN
+      id := Identifier();
+      IF status = Ok THEN
+        IF kind = 4 THEN Put(ORD("A")) ELSIF kind = 11 THEN Put(ORD("U")) ELSE Put(ORD("S")) END;
+        PutNumber(id); IF kind = 9 THEN Put(ORD(":")) END;
+        WHILE (status = Ok) & (at < end) DO
+          c := Byte(); Fail((c > 2) & (c # 128), Corrupt); IF status = Ok THEN PutHex(c) END
+        END
+      END
+    ELSE
+      n := Number(); Fail((n = 0) OR (at + n + 2 * qos > end), Corrupt);
+      IF status = Ok THEN
+        topic := at; stop := at + n;
+        IF stop > used THEN at := used; status := Truncated ELSE at := stop; Fail(~GoodTopic(data, topic, stop), Corrupt) END
+      END;
+      id := 0; IF qos > 0 THEN id := Identifier() END;
+      IF status = Ok THEN
+        Put(ORD("P")); Put(48 + dup); Put(48 + qos); Put(48 + retain); Put(ORD(":")); PutNumber(id); Put(ORD(":"));
+        FOR i := topic TO stop - 1 DO PutHex(data[i]) END; Put(ORD(":"));
+        WHILE (at < end) & (status = Ok) DO c := Byte(); IF status = Ok THEN PutHex(c) END END
+      END
+    END
+  END;
+  IF status = Ok THEN Put(ORD(".")) END
+END Packet;
+
+(* The trace of wire[0..count), the status and the offset where reading stopped. *)
+PROCEDURE Read*(wire: Block; count, limit: INTEGER; VAR told: Block; VAR length, end, place: INTEGER);
+BEGIN
+  data := wire; used := count; at := 0; status := Ok; size := 0;
+  WHILE (status = Ok) & (at < used) DO Packet(limit) END;
+  told := trace; length := size; end := status; place := at
+END Read;
+END Oracle.

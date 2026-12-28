@@ -1,0 +1,31 @@
+MODULE Main;
+(* Deadlines hold also when the server sends and takes without a pause, so that the client never
+   has to wait. The server is tests/endless/provider, and without it this does not compile. *)
+IMPORT Full, Meanwhile, MQTT, TCP := Net.TCP;
+
+VAR o: MQTT.Options;
+
+PROCEDURE Open(VAR c: MQTT.Client);
+BEGIN ASSERT(MQTT.ConnectWith(c, "127.0.0.1", 1, o) = MQTT.Ok)
+END Open;
+
+PROCEDURE main(): INTEGER;
+VAR c: MQTT.Client; m: MQTT.Message; granted, i, qos: INTEGER; block: ARRAY 65536 OF BYTE; large: BYTES;
+BEGIN
+  ASSERT(TCP.StandInOfThisTest); Meanwhile.Run; Full.Run;
+  MQTT.Defaults(o); o.timeoutMillis := 200; o.maxPacketBytes := 268435455; o.maxWaitingBytes := 268435455;
+  Open(c); ASSERT(MQTT.Publish(c, "t", "hi", 1) = MQTT.Timeout); ASSERT(MQTT.Uncertain(c) = 1);
+  Open(c); ASSERT(MQTT.Subscribe(c, "t", 1, granted) = MQTT.Timeout);
+  Open(c); ASSERT(MQTT.Receive(c, 100, m) = MQTT.NoMessage); ASSERT(MQTT.Receive(c, 0, m) = MQTT.NoMessage);
+  ASSERT(MQTT.KeepAlive(c) = MQTT.Ok); ASSERT(MQTT.Publish(c, "t", "hi", 0) = MQTT.Ok);
+  MQTT.Close(c); ASSERT(~MQTT.Connected(c));
+  (* 16 MiB take the server two seconds. All of it moves the deadline, but not the end that nothing moves. *)
+  o.longestMillis := 200; FOR i := 1 TO 256 DO large := large + BYTES(block) END;
+  FOR qos := 0 TO 1 DO
+    Open(c); ASSERT(MQTT.PublishBytes(c, "t", large, qos) = MQTT.Timeout); ASSERT((MQTT.Unacknowledged(c) = qos) & (MQTT.Uncertain(c) = 0)); MQTT.Close(c)
+  END;
+  (* Without that end, and with enough that moves, it goes through. *)
+  o.longestMillis := MQTT.Unlimited; Open(c); ASSERT(MQTT.PublishBytes(c, "t", large, 0) = MQTT.Ok); MQTT.Close(c)
+RETURN 0
+END main;
+END Main.

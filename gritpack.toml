@@ -1,0 +1,16 @@
+[package]
+name = "@oberon/mqtt"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "An MQTT 3.1.1 client for QoS 0 and 1 with deadlines, on an incremental codec without a heap."
+keywords = ["oberon", "oberon-07z", "mqtt", "publish", "subscribe", "client"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "CHANGELOG.md", "LIMITS.md", "LICENSE"]
+
+[dependencies]
+"@oberon/dns" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"
+"@oberon/tls" = "^1.0.0"

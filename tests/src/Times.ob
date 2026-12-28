@@ -1,0 +1,139 @@
+MODULE Times;
+(* Deadlines, the keep-alive, and servers that are slow or silent. *)
+IMPORT MQTT, Peer, Wire, Time, Text;
+
+CONST Slack = 2000;   (* for a loaded machine *)
+
+VAR c: MQTT.Client; o: MQTT.Options; clock: Time.Clock; start: Time.Instant;
+
+PROCEDURE Begin;
+BEGIN Time.Now(clock, start)
+END Begin;
+
+(* At least low milliseconds went by, and not many more. *)
+PROCEDURE Took(low: INTEGER);
+VAR d: Time.Duration;
+BEGIN
+  ASSERT(Time.Since(clock, start, d)); ASSERT(Time.InMilliseconds(d) >= low); ASSERT(Time.InMilliseconds(d) < low + Slack)
+END Took;
+
+(* As Took, for a place that has to be told apart from the others. *)
+PROCEDURE Lasted(low: INTEGER): BOOLEAN;
+VAR d: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, d)) RETURN (Time.InMilliseconds(d) >= low) & (Time.InMilliseconds(d) < low + Slack)
+END Lasted;
+
+PROCEDURE Between(low, high: INTEGER);
+VAR d: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, d)); ASSERT(Time.InMilliseconds(d) >= low); ASSERT(Time.InMilliseconds(d) < high)
+END Between;
+
+PROCEDURE Open(timeout, keep: INTEGER);
+BEGIN Peer.Defaults(o); o.timeoutMillis := timeout; o.keepAliveSeconds := keep; ASSERT(keep < 256)
+END Open;
+
+PROCEDURE Silence;
+VAR m: MQTT.Message; granted, i: INTEGER;
+BEGIN
+  Open(150, 60); Peer.Greet(""); Peer.Go; Begin; ASSERT(Peer.Is(MQTT.ConnectWith(c, "127.0.0.1", Peer.port, o), MQTT.Timeout)); Took(150);
+  Peer.OpenWith(c, o); Begin; ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Timeout)); Took(150);
+  ASSERT((MQTT.Unacknowledged(c) = 1) & (MQTT.Uncertain(c) = 1) & ~MQTT.Connected(c));
+  Peer.Greet("20 02 00 00"); Peer.Go; Begin; ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Timeout)); Took(150); ASSERT(MQTT.Unacknowledged(c) = 1);
+  Peer.OpenWith(c, o); Begin; ASSERT(Peer.Is(MQTT.Subscribe(c, "t", 1, granted), MQTT.Timeout)); Took(150);
+  Peer.OpenWith(c, o); Begin; ASSERT(Peer.Is(MQTT.Unsubscribe(c, "t"), MQTT.Timeout)); Took(150);
+  (* Receiving nothing is no failure. *)
+  Peer.OpenWith(c, o); Begin; ASSERT(Peer.Is(MQTT.Receive(c, 300, m), MQTT.NoMessage)); Took(300); ASSERT(MQTT.Connected(c));
+  Begin; FOR i := 1 TO 1000 DO ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.NoMessage)) END; Took(0);
+  (* A server that does not close holds Close up to the deadline. *)
+  Begin; MQTT.Close(c); Took(150)
+END Silence;
+
+(* Bytes and even whole messages that keep coming do not move a deadline. *)
+PROCEDURE Trickle;
+VAR m: MQTT.Message; i, got, status: INTEGER;
+BEGIN
+  Open(1000, 60); Peer.OpenWith(c, o); Peer.Hear(9); FOR i := 1 TO 60 DO Peer.Say("30 03 00 01 61"); Peer.Pause(20) END; Peer.Go;
+  Begin; ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Timeout)); Took(1000);
+  WHILE MQTT.Receive(c, 0, m) = MQTT.Ok DO INC(got) END; ASSERT(got > 3); Wire.Sleep(1000);
+  (* A message that comes slowly is not lost when a Receive ends in the middle. *)
+  Peer.OpenWith(c, o); Peer.Say("30 0b 00 01 61"); FOR i := 1 TO 8 DO Peer.Pause(60); Peer.Say("78") END; Peer.Go; i := 0;
+  REPEAT Begin; status := MQTT.Receive(c, 100, m); INC(i); IF status # MQTT.Ok THEN Took(100) END; ASSERT(i < 60) UNTIL status # MQTT.NoMessage;
+  ASSERT((status = MQTT.Ok) & (LEN(m.payload) = 8) & (i > 2)); MQTT.Close(c)
+END Trickle;
+
+(* A message of many blocks. That what is there comes without waiting: tests/endless. *)
+PROCEDURE Blocks;
+VAR m: MQTT.Message; block: ARRAY 65536 OF BYTE;
+BEGIN
+  Open(5000, 60); Peer.OpenWith(c, o); Peer.Say("30 83 80 04 00 01 61"); Peer.SayBytes(BYTES(block)); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), MQTT.Ok)); ASSERT(LEN(m.payload) = 65536); Peer.Shut(c, "")
+END Blocks;
+
+(* One second of keep-alive: a ping after every half second of silence. *)
+PROCEDURE Pings;
+VAR m: MQTT.Message; i: INTEGER;
+BEGIN
+  Open(400, 1); Peer.OpenWith(c, o); ASSERT(Peer.Is(MQTT.Receive(c, 700, m), MQTT.NoMessage)); Peer.Shut(c, "c0 00");
+  Peer.OpenWith(c, o); FOR i := 1 TO 3 DO Peer.Hear(2); Peer.Say("d0 00") END; Peer.Go;
+  Begin; ASSERT(Peer.Is(MQTT.Receive(c, 1950, m), MQTT.NoMessage)); Took(1950);
+  FOR i := 1 TO 3 DO ASSERT(Peer.Heard("c0 00")) END; Peer.Shut(c, "");
+  (* Anything that is sent counts, so there is no ping here after two seconds. *)
+  Open(400, 4); Peer.OpenWith(c, o); FOR i := 1 TO 4 DO Wire.Sleep(600); ASSERT(Peer.Is(MQTT.Publish(c, "t", "", 0), MQTT.Ok)) END;
+  Peer.Shut(c, "30 03 00 01 74 30 03 00 01 74 30 03 00 01 74 30 03 00 01 74");
+  (* Without a keep-alive there is none either. *)
+  Open(400, 0); Peer.OpenWith(c, o); ASSERT(Peer.Is(MQTT.Receive(c, 700, m), MQTT.NoMessage)); Peer.Shut(c, "")
+END Pings;
+
+(* A ping without an answer. Bytes of a slow message show that the server is there. *)
+PROCEDURE Unanswered;
+VAR m: MQTT.Message; i: INTEGER;
+BEGIN
+  Open(300, 1); Peer.OpenWith(c, o); Begin; ASSERT(Peer.Is(MQTT.Receive(c, 9000, m), MQTT.Timeout)); Took(700);  (* half a second counts from the CONNECT *) ASSERT(~MQTT.Connected(c));
+  Peer.OpenWith(c, o); Peer.Say("30 0f 00 01 61"); FOR i := 1 TO 12 DO Peer.Pause(150); Peer.Say("78") END; Peer.Go;
+  ASSERT(Peer.Is(MQTT.Receive(c, 9000, m), MQTT.Ok)); ASSERT(LEN(m.payload) = 12); MQTT.Close(c)
+END Unanswered;
+
+(* A ping is due after two seconds of silence, so a computer that stops for one changes nothing. *)
+PROCEDURE Working;
+VAR m: MQTT.Message;
+BEGIN
+  Open(300, 4); Peer.OpenWith(c, o); Peer.Say("32 05 00 01 61 00 07"); Peer.Hear(2); Peer.Say("d0 00"); Peer.Hear(2); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), MQTT.Ok));
+  (* The message is not acknowledged by KeepAlive. *)
+  ASSERT(Peer.Is(MQTT.KeepAlive(c), MQTT.Ok)); Wire.Sleep(2100); ASSERT(Peer.Is(MQTT.KeepAlive(c), MQTT.Ok));
+  Wire.Sleep(2100); ASSERT(Peer.Is(MQTT.KeepAlive(c), MQTT.Ok)); ASSERT(Peer.Heard("c0 00") & Peer.Heard("c0 00"));
+  Wire.Sleep(400); Begin; ASSERT(Peer.Is(MQTT.KeepAlive(c), MQTT.Timeout)); Took(0); ASSERT(~MQTT.Connected(c)); MQTT.Close(c)
+END Working;
+
+(* What takes several times as long as timeoutMillis, but keeps moving. The message is larger than what systems hold, and
+   only its first part is taken slowly: what waits in the system moves nothing that the client could count. *)
+PROCEDURE Slow*;
+VAR large, small: BYTES; text: STRING; i, step, rest: INTEGER;
+BEGIN
+  Peer.Scene("Times.Slow, slow reader"); MQTT.Defaults(o); ASSERT((o.leastRate = 1024) & (o.longestMillis = MQTT.Unlimited));
+  IF Wire.Slowly("Times.Slow, slow reader", step, rest) THEN
+    ASSERT(Text.Repeat("0123456789", (10 * step + rest) DIV 10, text)); large := Text.Encode(text);
+    Open(2000, 60); Peer.OpenWith(c, o); FOR i := 1 TO 10 DO Peer.Hear(step); Peer.Pause(300) END;
+    Peer.Hear(rest + 10); Peer.Say("40 02 00 01"); Peer.Go; Begin; ASSERT(Peer.Is(MQTT.PublishBytes(c, "t", large, 1), MQTT.Ok)); Between(2900, 60000); MQTT.Close(c)
+  END;
+  (* The end that nothing moves. tests/endless has it for a message, and pings between slow pieces. *)
+  Peer.Scene("Times.Slow, longestMillis"); Open(2000, 60);
+  o.timeoutMillis := 60000; o.longestMillis := 300; Peer.Greet(""); Peer.HearAll; Peer.Go; Begin; ASSERT(Peer.Is(MQTT.ConnectWith(c, "127.0.0.1", Peer.port, o), MQTT.Timeout)); Between(300, 5000); Peer.Settle;
+  (* Messages that arrive do not extend a call that sends. *)
+  Peer.Scene("Times.Slow, arrivals"); Open(1000, 60); FOR i := 1 TO 40 DO small := small + Peer.Hex("78 78 78 78 78 78 78 78 78 78") END;
+  Peer.OpenWith(c, o); Peer.Say("30 80 80 80 04 00 01 61"); FOR i := 1 TO 60 DO Peer.SayBytes(small); Peer.Pause(50) END; Peer.Go;
+  Begin; ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Timeout)); ASSERT(Lasted(1000)); MQTT.Close(c); Peer.Settle;
+  (* Nor do pings, however little leastRate is. The message itself does, once. *)
+  Peer.Scene("Times.Slow, pings"); Open(2000, 1); o.leastRate := 1; Peer.OpenWith(c, o); Peer.Hear(9); FOR i := 1 TO 16 DO Peer.Hear(2); Peer.Say("d0 00") END; Peer.Go;
+  Begin; ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Timeout)); ASSERT(Lasted(4000)); Peer.Settle;
+  Peer.Greet(""); Peer.HearAll; Peer.Go; Begin; ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Timeout)); ASSERT(Lasted(2000)); MQTT.Close(c); Peer.Settle;
+  (* The time for connecting is not taken from the messages that are sent again. *)
+  Peer.Scene("Times.Slow, sent again"); Open(2000, 60); Peer.OpenWith(c, o); Peer.Hear(9); Peer.Hang; Peer.Go; ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Lost)); Peer.Settle;
+  Peer.Accept; Peer.Hear(15); Peer.Pause(1400); Peer.Say("20 02 00 00"); Peer.Hear(9); Peer.Pause(1200); Peer.Say("40 02 00 02"); Peer.Go;
+  Begin; ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Ok)); Between(2590, 10000); MQTT.Close(c); Peer.Settle
+END Slow;
+
+PROCEDURE Run*;
+BEGIN Peer.Scene("Times.Silence"); Silence; Peer.Scene("Times.Trickle"); Trickle; Peer.Scene("Times.Blocks"); Blocks; Peer.Scene("Times.Pings"); Pings; Peer.Scene("Times.Unanswered"); Unanswered; Peer.Scene("Times.Working"); Working
+END Run;
+END Times.

@@ -1,0 +1,146 @@
+MODULE Maker;
+(* Packets as they travel, written from the OASIS standard of MQTT 3.1.1 and with nothing of the library: those of a
+   server by chance, with the harm that may come to them, and those of a client from what the test gives. *)
+IMPORT O := Oracle, Bytes;
+
+VAR wire*: O.Block; used*: INTEGER;    (* the last input *)
+    longest*: INTEGER;                 (* the length of the longest packet in it, without its head *)
+    chance: INTEGER;
+
+(* Park and Miller's generator. *)
+PROCEDURE Below*(n: INTEGER): INTEGER;
+BEGIN chance := chance * 48271 MOD 2147483647
+RETURN chance MOD n
+END Below;
+
+PROCEDURE Seed*(n: INTEGER);
+BEGIN chance := n
+END Seed;
+
+PROCEDURE Clear*;
+BEGIN used := 0; longest := 0
+END Clear;
+
+PROCEDURE Byte*(b: INTEGER);
+BEGIN wire[used] := b; INC(used)
+END Byte;
+
+PROCEDURE Say*(bytes: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(bytes) - 1 DO Byte(bytes[i]) END
+END Say;
+
+PROCEDURE Number*(n: INTEGER);
+BEGIN Byte(n DIV 256); Byte(n MOD 256)
+END Number;
+
+(* [2.2.3]. digits asks for a longer form than needed, which the standard allows. *)
+PROCEDURE Length*(n, digits: INTEGER);
+VAR done: INTEGER;
+BEGIN
+  done := 1;
+  WHILE (n >= 128) OR (done < digits) DO Byte(128 + n MOD 128); n := n DIV 128; INC(done) END;
+  Byte(n)
+END Length;
+
+(* The bytes from start on are the body of a packet. Put its first byte and its length in front of them. *)
+PROCEDURE Close*(start, first, digits: INTEGER);
+VAR body: O.Block; size, i: INTEGER;
+BEGIN
+  size := used - start; FOR i := 0 TO size - 1 DO body[i] := wire[start + i] END;
+  used := start; Byte(first); Length(size, digits); FOR i := 0 TO size - 1 DO Byte(body[i]) END;
+  IF size > longest THEN longest := size END
+END Close;
+
+PROCEDURE Same(b, count: INTEGER);
+BEGIN WHILE count > 0 DO Byte(b); DEC(count) END
+END Same;
+
+(* Keep only the first count bytes. *)
+PROCEDURE Cut*(count: INTEGER);
+BEGIN used := count
+END Cut;
+
+(* A topic with its length in front. *)
+PROCEDURE Topic*;
+VAR start: INTEGER;
+BEGIN
+  start := used; Number(0);
+  CASE Below(11) OF
+    0: Say("a"::bytes)
+  | 1: Say("a/b"::bytes)
+  | 2: Say("/"::bytes)
+  | 3: Say("$SYS/x"::bytes)
+  | 4: Say("caf\u{E9}/\u{20AC}/\u{1F600}"::bytes)
+  | 5: Same(120, 5)
+  | 6: Same(120, 127)
+  | 7: Same(120, 200)
+  | 8: Say(" "::bytes)
+  | 9: Byte(1)
+  | 10: Say("\u{FEFF}a"::bytes)
+  END;
+  wire[start] := (used - start - 2) DIV 256; wire[start + 1] := (used - start - 2) MOD 256
+END Topic;
+
+PROCEDURE Identifier*(): INTEGER;
+VAR id: INTEGER;
+BEGIN
+  CASE Below(5) OF 0: id := 1 | 1: id := 255 | 2: id := 256 | 3: id := 65535 | 4: id := 1 + Below(65535) END
+RETURN id
+END Identifier;
+
+PROCEDURE Noise*(count: INTEGER);
+BEGIN WHILE count > 0 DO Byte(Below(256)); DEC(count) END
+END Noise;
+
+(* One packet that a server may send. *)
+PROCEDURE Packet*;
+VAR start, digits, count, i, qos, first: INTEGER;
+BEGIN
+  start := used; digits := Below(6); IF digits < 2 THEN digits := 0 ELSIF digits = 5 THEN digits := 2 END;
+  CASE Below(9) OF
+    0: i := Below(7); IF i = 0 THEN Byte(1); Byte(0) ELSE Byte(0); Byte(i - 1) END; Close(start, 20H, digits)
+  | 1: Number(Identifier()); Close(start, 40H, digits)
+  | 2: Number(Identifier()); count := Below(4); IF count = 0 THEN count := 1 ELSIF count = 3 THEN count := 5 END;
+       FOR i := 1 TO count DO first := Below(4); IF first = 3 THEN first := 128 END; Byte(first) END; Close(start, 90H, digits)
+  | 3: Number(Identifier()); Close(start, 0B0H, digits)
+  | 4: Close(start, 0D0H, digits)
+  | 5, 6, 7, 8:
+       qos := Below(2); first := 30H + 2 * qos + Below(2); IF qos = 1 THEN INC(first, 8 * Below(2)) END;
+       Topic; IF qos = 1 THEN Number(Identifier()) END;
+       CASE Below(6) OF 0: count := 0 | 1: count := 1 | 2: count := 2 | 3: count := 20 | 4: count := 121 | 5: count := 130 END;
+       Noise(count); Close(start, first, digits)
+  END
+END Packet;
+
+(* Change, drop or insert a byte, cut the end off, or turn a bit around. *)
+PROCEDURE Damage*;
+CONST Often = "\0\u{1}\u{2}\u{3}\u{6}#+/04Pbp\u{7F}"::bytes;
+VAR times, at, i, pick: INTEGER;
+BEGIN
+  times := Below(3); IF times = 0 THEN times := 1 END;
+  WHILE times > 0 DO
+    at := Below(used); pick := Below(6);
+    IF pick = 0 THEN
+      i := Below(18);
+      IF i < 14 THEN wire[at] := Often[i] ELSIF i = 14 THEN wire[at] := 128 ELSIF i = 15 THEN wire[at] := 192
+      ELSIF i = 16 THEN wire[at] := 237 ELSE wire[at] := 255
+      END
+    ELSIF (pick = 1) & (used > 1) THEN FOR i := at TO used - 2 DO wire[i] := wire[i + 1] END; DEC(used)
+    ELSIF pick = 2 THEN FOR i := used TO at + 1 BY -1 DO wire[i] := wire[i - 1] END; wire[at] := Below(256); INC(used)
+    ELSIF (pick = 3) & (at > 0) THEN used := at
+    ELSE
+      i := 1; pick := Below(8); WHILE pick > 0 DO i := 2 * i; DEC(pick) END;
+      IF wire[at] DIV i MOD 2 = 1 THEN wire[at] := wire[at] - i ELSE wire[at] := wire[at] + i END
+    END;
+    DEC(times)
+  END
+END Damage;
+
+(* ---- What a client sends. Its texts are parts of data. ---- *)
+
+PROCEDURE Field*(data: O.Block; part: Bytes.Range);
+VAR i: INTEGER;
+BEGIN Number(part.count); FOR i := part.start TO part.start + part.count - 1 DO Byte(data[i]) END
+END Field;
+END Maker.

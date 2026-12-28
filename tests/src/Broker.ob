@@ -1,0 +1,478 @@
+MODULE Broker;
+(* A strict MQTT 3.1.1 broker for QoS 0 and 1, written from the OASIS standard of 29 October 2014 and apart from the
+   library. The numbers in brackets are those of its sections and conformance statements. It counts what a client
+   does wrong and hangs up on it. It can also hang up by chance, at a PUBLISH or a PUBACK, before or after it took
+   notice of it. It runs in a process of its own and serves all its clients in one loop. *)
+IMPORT TCP := Net.TCP, E := Host.Events, S := Net.Status, IO, IO.Console, Wire, Text, Time, Random, B := Bytes, M := Bytes.Managed;
+
+CONST Links = 16; Sessions = 32; Patience = 100;    (* the longest wait of the loop in milliseconds *)
+
+TYPE Message = RECORD topic: STRING; payload: BYTES; qos: INTEGER; retain: BOOLEAN END;
+     (* Lists go through pools, in which 0 is the end of a list. So everything can be given back. *)
+     Kept = RECORD used: BOOLEAN; message: Message; id, next: INTEGER END;
+     Filter = RECORD used: BOOLEAN; name: STRING; qos, next: INTEGER END;
+     Session = RECORD
+       used: BOOLEAN; client: STRING; filters, unacked: INTEGER;    (* the latter in the order in which they were sent *)
+       last, link: INTEGER                                   (* the last identifier, and the link or -1 *)
+     END;
+     Link = RECORD
+       used, closing, clean, hasWill: BOOLEAN; stream: TCP.Stream;
+       in, out: BYTES; sent: INTEGER;                        (* what is not yet a packet, and what is not yet sent *)
+       session: INTEGER; will: Message; keep: INTEGER; heard: Time.Instant
+     END;
+     (* What a client sent, once all of it is known to be right. *)
+     Packet = RECORD
+       kind, id, keep: INTEGER; clean, hasWill: BOOLEAN; client, user: STRING; message, will: Message; filters: INTEGER
+     END;
+
+VAR links: ARRAY Links OF Link; session: ARRAY Sessions OF Session;
+    filter: ARRAY 64 OF Filter; kept: ARRAY 4096 OF Kept; retained: INTEGER;
+    events: E.Handle; clock: Time.Clock;
+    random: Random.State; chaos, made, violations, hangups, published: INTEGER;
+    body: BYTES; at: INTEGER; wrong: BOOLEAN;                (* the packet that is being read *)
+
+(* ---- Names [4.7], [1.5.3] ---- *)
+
+PROCEDURE Has(s: STRING; c: CHAR): BOOLEAN;
+VAR i: INTEGER;
+BEGIN WHILE (i < LEN(s)) & (s[i] # c) DO INC(i) END
+RETURN i < LEN(s)
+END Has;
+
+PROCEDURE GoodTopic(topic: STRING): BOOLEAN;
+RETURN (LEN(topic) > 0) & ~Has(topic, "+") & ~Has(topic, "#")
+END GoodTopic;
+
+(* The level that begins at at, which moves behind it, and behind the end after the last level. *)
+PROCEDURE Level(name: STRING; VAR at: INTEGER): STRING;
+VAR level: STRING;
+BEGIN
+  WHILE (at < LEN(name)) & (name[at] # "/") DO level := level + STR(name[at]); INC(at) END; INC(at)
+RETURN level
+END Level;
+
+PROCEDURE GoodFilter(filter: STRING): BOOLEAN;
+VAR at: INTEGER; level: STRING; good: BOOLEAN;
+BEGIN
+  good := LEN(filter) > 0;
+  WHILE good & (at <= LEN(filter)) DO
+    level := Level(filter, at);
+    IF level = "#" THEN good := at > LEN(filter) ELSE good := (level = "+") OR ~Has(level, "+") & ~Has(level, "#") END
+  END
+RETURN good
+END GoodFilter;
+
+PROCEDURE Matches(filter, topic: STRING): BOOLEAN;
+VAR f, t: INTEGER; want, level: STRING; same, over: BOOLEAN;
+BEGIN
+  same := (topic[0] # "$") OR (filter[0] # "+") & (filter[0] # "#");
+  WHILE same & ~over & (f <= LEN(filter)) DO
+    want := Level(filter, f);
+    IF want = "#" THEN over := TRUE
+    ELSIF t > LEN(topic) THEN same := FALSE
+    ELSE level := Level(topic, t); same := (want = "+") OR (want = level)
+    END
+  END
+RETURN same & (over OR (t > LEN(topic)))
+END Matches;
+
+(* ---- Writing ---- *)
+
+PROCEDURE One(b: INTEGER): BYTES;
+VAR block: ARRAY 1 OF BYTE;
+BEGIN block[0] := b
+RETURN BYTES(block)
+END One;
+
+PROCEDURE Two(n: INTEGER): BYTES;
+RETURN One(n DIV 256) + One(n MOD 256)
+END Two;
+
+PROCEDURE Write(link, first: INTEGER; content: BYTES);
+VAR head: BYTES; n: INTEGER;
+BEGIN
+  head := One(first); n := LEN(content);
+  WHILE n >= 128 DO head := head + One(128 + n MOD 128); n := n DIV 128 END;
+  links[link].out := links[link].out + (head + One(n) + content)
+END Write;
+
+PROCEDURE Publish(link: INTEGER; m: Message; id: INTEGER; repeated: BOOLEAN);
+VAR name, content: BYTES;
+BEGIN
+  name := Text.Encode(m.topic); content := Two(LEN(name)) + name; IF m.qos = 1 THEN content := content + Two(id) END;
+  Write(link, 30H + 8 * ORD(repeated) + 2 * m.qos + ORD(m.retain), content + m.payload)
+END Publish;
+
+(* ---- Reading what a client sends. The first thing that is wrong is told. ---- *)
+
+PROCEDURE Must(good: BOOLEAN; what: STRING);
+BEGIN
+  IF ~good & ~wrong THEN wrong := TRUE; INC(violations); ASSERT(Console.PrintLine("VIOLATION " + what) = IO.Ok) END
+END Must;
+
+PROCEDURE Part(data: BYTES; start, count: INTEGER): BYTES;
+VAR part: B.Range; block: ARRAY 65536 OF BYTE; result, piece: BYTES; stop: INTEGER;
+BEGIN
+  part.start := start; stop := start + count;
+  WHILE part.start < stop DO
+    part.count := stop - part.start; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(M.CopyFrom(data, part, block, 0)); ASSERT(M.Freeze(block, part.count, piece) = M.Ok);
+    result := result + piece; INC(part.start, part.count)
+  END
+RETURN result
+END Part;
+
+PROCEDURE Take(count: INTEGER): BYTES;
+VAR part: BYTES;
+BEGIN
+  Must(at + count <= LEN(body), "packet too short"); IF ~wrong THEN part := Part(body, at, count); INC(at, count) END
+RETURN part
+END Take;
+
+PROCEDURE Byte(): INTEGER;
+VAR data: BYTES; b: INTEGER;
+BEGIN data := Take(1); IF ~wrong THEN b := data[0] END
+RETURN b
+END Byte;
+
+PROCEDURE Number(): INTEGER;
+VAR high: INTEGER;
+BEGIN high := Byte()
+RETURN 256 * high + Byte()
+END Number;
+
+PROCEDURE Field(): BYTES;
+RETURN Take(Number())
+END Field;
+
+PROCEDURE Words(what: STRING): STRING;
+VAR text: STRING; bad: INTEGER;
+BEGIN Must(Text.Decode(Field(), text, bad) = 0, what); Must(~Has(text, "\0"), what)
+RETURN text
+END Words;
+
+PROCEDURE Connect(VAR p: Packet; flags: INTEGER);
+VAR f: INTEGER; password: BYTES;
+BEGIN
+  Must(flags = 0, "CONNECT flags"); Must(Field() = BYTES("MQTT"::bytes), "protocol name"); Must(Byte() = 4, "protocol level");
+  f := Byte(); Must(~ODD(f), "reserved connect flag");                                           (* [3.1.2-3] *)
+  p.clean := ODD(f DIV 2); p.keep := Number(); p.client := Words("client id");
+  Must((LEN(p.client) > 0) OR p.clean, "empty client id");                                       (* [3.1.3-7] *)
+  p.hasWill := ODD(f DIV 4); p.will.qos := f DIV 8 MOD 4; p.will.retain := ODD(f DIV 32);
+  IF p.hasWill THEN
+    p.will.topic := Words("will topic"); p.will.payload := Field(); Must(GoodTopic(p.will.topic) & (p.will.qos < 2), "will")
+  ELSE Must((p.will.qos = 0) & ~p.will.retain, "will flags")
+  END;
+  IF ODD(f DIV 128) THEN p.user := Words("user") END;
+  IF ODD(f DIV 64) THEN Must(ODD(f DIV 128), "password without user"); password := Field() END   (* [3.1.2-22] *)
+END Connect;
+
+PROCEDURE NewFilter(name: STRING; next: INTEGER): INTEGER;
+VAR f: INTEGER;
+BEGIN f := 1; WHILE filter[f].used DO INC(f) END; filter[f].used := TRUE; filter[f].name := name; filter[f].next := next
+RETURN f
+END NewFilter;
+
+PROCEDURE Read(VAR p: Packet; first: INTEGER);
+VAR flags, f, last: INTEGER;
+BEGIN
+  p.kind := first DIV 16; flags := first MOD 16;
+  CASE p.kind OF
+    1: Connect(p, flags)
+  | 3:
+      p.message.qos := flags DIV 2 MOD 4; p.message.retain := ODD(flags);
+      Must((p.message.qos = 1) OR (p.message.qos = 0) & (flags < 8), "PUBLISH flags");
+      p.message.topic := Words("topic"); Must(GoodTopic(p.message.topic), "topic");
+      IF p.message.qos = 1 THEN p.id := Number(); Must(p.id > 0, "identifier 0") END;
+      p.message.payload := Take(LEN(body) - at)
+  | 4: Must(flags = 0, "PUBACK flags"); p.id := Number()
+  | 8, 10:
+      Must(flags = 2, "SUBSCRIBE flags"); p.id := Number(); Must(p.id > 0, "identifier 0");      (* [3.8.1-1] [3.10.1-1] *)
+      REPEAT
+        f := NewFilter(Words("filter"), 0); Must(GoodFilter(filter[f].name), "filter");
+        IF p.kind = 8 THEN filter[f].qos := Byte(); Must(filter[f].qos < 3, "requested QoS") END;
+        IF last = 0 THEN p.filters := f ELSE filter[last].next := f END; last := f
+      UNTIL wrong OR (at = LEN(body))
+  | 12, 14: Must(flags = 0, "flags")
+  ELSE Must(FALSE, "packet type")
+  END;
+  Must(at = LEN(body), "bytes after the packet")
+END Read;
+
+(* ---- Sessions ---- *)
+
+PROCEDURE NewKept(m: Message; id, next: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN k := 1; WHILE kept[k].used DO INC(k) END; kept[k].used := TRUE; kept[k].message := m; kept[k].id := id; kept[k].next := next
+RETURN k
+END NewKept;
+
+(* Give one back. The result is the one after it. *)
+PROCEDURE Drop(k: INTEGER): INTEGER;
+VAR blank: Kept; next: INTEGER;
+BEGIN next := kept[k].next; kept[k] := blank
+RETURN next
+END Drop;
+
+PROCEDURE DropFilter(f: INTEGER): INTEGER;
+VAR blank: Filter; next: INTEGER;
+BEGIN next := filter[f].next; filter[f] := blank
+RETURN next
+END DropFilter;
+
+(* The session of this client, or 0. *)
+PROCEDURE Known(client: STRING): INTEGER;
+VAR s: INTEGER;
+BEGIN s := Sessions - 1; WHILE (s > 0) & ~(session[s].used & (session[s].client = client)) DO DEC(s) END
+RETURN s
+END Known;
+
+PROCEDURE Remove(s: INTEGER);
+VAR blank: Session;
+BEGIN
+  WHILE session[s].filters # 0 DO session[s].filters := DropFilter(session[s].filters) END;
+  WHILE session[s].unacked # 0 DO session[s].unacked := Drop(session[s].unacked) END; session[s] := blank
+END Remove;
+
+(* Kept until it is acknowledged, and sent now if there is a link [4.4], [4.6]. *)
+PROCEDURE Send(s: INTEGER; m: Message);
+VAR k, last, id: INTEGER; free: BOOLEAN;
+BEGIN
+  IF m.qos = 1 THEN
+    REPEAT
+      session[s].last := session[s].last MOD 65535 + 1; id := session[s].last; free := TRUE; last := 0; k := session[s].unacked;
+      WHILE k # 0 DO free := free & (kept[k].id # id); last := k; k := kept[k].next END
+    UNTIL free;
+    k := NewKept(m, id, 0); IF last = 0 THEN session[s].unacked := k ELSE kept[last].next := k END
+  END;
+  IF session[s].link >= 0 THEN Publish(session[s].link, m, id, FALSE) END
+END Send;
+
+PROCEDURE Forget(topic: STRING);
+VAR r, before, next: INTEGER;
+BEGIN
+  r := retained; WHILE (r # 0) & (kept[r].message.topic # topic) DO before := r; r := kept[r].next END;
+  IF r # 0 THEN next := Drop(r); IF before = 0 THEN retained := next ELSE kept[before].next := next END END
+END Forget;
+
+PROCEDURE Route(m: Message);
+VAR s, f, granted: INTEGER; copy: Message;
+BEGIN
+  INC(published);
+  IF m.retain THEN Forget(m.topic); IF LEN(m.payload) > 0 THEN retained := NewKept(m, 0, retained) END END;
+  FOR s := 1 TO Sessions - 1 DO
+    f := session[s].filters; granted := -1;
+    WHILE f # 0 DO IF (filter[f].qos > granted) & Matches(filter[f].name, m.topic) THEN granted := filter[f].qos END; f := filter[f].next END;
+    copy := m; copy.retain := FALSE; IF granted < copy.qos THEN copy.qos := granted END;
+    IF (granted >= 0) & ((session[s].link >= 0) OR (copy.qos = 1)) THEN Send(s, copy) END
+  END
+END Route;
+
+(* The end of a link: what was written still goes out, and the will is published unless a DISCONNECT took it back. *)
+PROCEDURE Leave(link: INTEGER);
+VAR s: INTEGER;
+BEGIN
+  IF ~links[link].closing THEN
+    links[link].closing := TRUE; s := links[link].session; links[link].session := 0;
+    IF s # 0 THEN session[s].link := -1; IF links[link].clean THEN Remove(s) END END;
+    IF links[link].hasWill THEN links[link].hasWill := FALSE; Route(links[link].will) END
+  END
+END Leave;
+
+PROCEDURE Greet(link: INTEGER; VAR p: Packet);
+VAR s, k: INTEGER; present: BOOLEAN;
+BEGIN
+  Must(p.kind = 1, "no CONNECT");
+  IF wrong THEN Leave(link)
+  ELSIF p.user = "bad" THEN Write(link, 20H, Two(5)); Leave(link)
+  ELSE
+    IF LEN(p.client) = 0 THEN INC(made); p.client := "made-" + Text.FromInt(made) END;
+    s := Known(p.client);
+    IF s # 0 THEN IF session[s].link >= 0 THEN Leave(session[s].link); s := Known(p.client) END END;  (* [3.1.4-2] *)
+    present := (s # 0) & ~p.clean;
+    IF ~present THEN
+      IF s # 0 THEN Remove(s) END;
+      s := 1; WHILE session[s].used DO INC(s) END; session[s].used := TRUE; session[s].client := p.client
+    END;
+    session[s].link := link; links[link].session := s; links[link].clean := p.clean; links[link].keep := p.keep;
+    links[link].hasWill := p.hasWill; links[link].will := p.will; Write(link, 20H, Two(256 * ORD(present)));
+    k := session[s].unacked; WHILE k # 0 DO Publish(link, kept[k].message, kept[k].id, TRUE); k := kept[k].next END  (* [4.4.0-1] *)
+  END
+END Greet;
+
+PROCEDURE Chance(link: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  ASSERT(Random.Below(random, 1000, n));
+  IF (n < chaos) & ~links[link].closing THEN INC(hangups); Leave(link) END
+END Chance;
+
+(* One filter of a SUBSCRIBE or UNSUBSCRIBE. The result is the QoS that is granted, or 128. *)
+PROCEDURE Want(s: INTEGER; name: STRING; qos: INTEGER; subscribe: BOOLEAN): INTEGER;
+VAR old, before, next, answer: INTEGER;
+BEGIN
+  answer := qos; IF qos > 1 THEN answer := 1 END;
+  old := session[s].filters; WHILE (old # 0) & (filter[old].name # name) DO before := old; old := filter[old].next END;
+  IF ~subscribe THEN
+    IF old # 0 THEN next := DropFilter(old); IF before = 0 THEN session[s].filters := next ELSE filter[before].next := next END END
+  ELSIF Text.Find(name, "secret") = 0 THEN answer := 128
+  ELSE
+    IF old = 0 THEN old := NewFilter(name, session[s].filters); session[s].filters := old END;
+    filter[old].qos := answer
+  END
+RETURN answer
+END Want;
+
+PROCEDURE Subscribe(link: INTEGER; p: Packet);
+VAR s, f, r: INTEGER; codes: BYTES; m: Message;
+BEGIN
+  s := links[link].session; codes := Two(p.id); f := p.filters;
+  WHILE f # 0 DO
+    r := Want(s, filter[f].name, filter[f].qos, p.kind = 8); IF p.kind = 8 THEN codes := codes + One(r) END;
+    filter[f].qos := r; f := filter[f].next
+  END;
+  IF p.kind = 10 THEN Write(link, 0B0H, codes)
+  ELSE
+    Write(link, 90H, codes); f := p.filters;
+    WHILE f # 0 DO
+      r := retained;
+      WHILE r # 0 DO
+        m := kept[r].message; IF m.qos > filter[f].qos THEN m.qos := filter[f].qos END;
+        IF (filter[f].qos < 128) & Matches(filter[f].name, m.topic) THEN Send(s, m) END;
+        r := kept[r].next
+      END;
+      f := filter[f].next
+    END
+  END
+END Subscribe;
+
+PROCEDURE Handle(link: INTEGER; p: Packet);
+VAR s: INTEGER;
+BEGIN
+  s := links[link].session;
+  CASE p.kind OF
+    1: Must(FALSE, "second CONNECT")
+  | 3:
+      Chance(link);
+      IF ~links[link].closing THEN
+        Route(p.message); Chance(link);
+        IF (p.message.qos = 1) & ~links[link].closing THEN Write(link, 40H, Two(p.id)) END
+      END
+  | 4:
+      Chance(link);
+      IF ~links[link].closing THEN                      (* [4.6.0-2]: in the order in which the messages came *)
+        IF session[s].unacked = 0 THEN Must(FALSE, "PUBACK for nothing")
+        ELSE Must(kept[session[s].unacked].id = p.id, "PUBACK out of order"); IF ~wrong THEN session[s].unacked := Drop(session[s].unacked) END
+        END
+      END
+  | 8, 10: Subscribe(link, p)
+  | 12: Write(link, 0D0H, BYTES(""::bytes))
+  | 14: links[link].hasWill := FALSE; Leave(link)                                                (* [3.14.4-3] *)
+  END
+END Handle;
+
+(* ---- The loop ---- *)
+
+(* Take the packets that are complete out of what has arrived. *)
+PROCEDURE Digest(link: INTEGER);
+VAR data: BYTES; size, unit, i, start: INTEGER; whole: BOOLEAN; p, blank: Packet;
+BEGIN
+  whole := TRUE;
+  WHILE whole & ~links[link].closing DO
+    data := links[link].in; i := start + 1; size := 0; unit := 1; whole := i < LEN(data);
+    WHILE whole & (data[i] >= 128) & (i < start + 4) DO INC(size, data[i] MOD 128 * unit); unit := 128 * unit; INC(i); whole := i < LEN(data) END;
+    wrong := FALSE;
+    IF whole THEN
+      Must(data[i] < 128, "length"); INC(size, data[i] MOD 128 * unit); whole := LEN(data) - i - 1 >= size;
+      IF whole & ~wrong THEN
+        body := Part(data, i + 1, size); at := 0; p := blank; Read(p, data[start]); start := i + 1 + size;
+        IF ~wrong THEN IF links[link].session = 0 THEN Greet(link, p) ELSE Handle(link, p) END END;
+        WHILE p.filters # 0 DO p.filters := DropFilter(p.filters) END
+      END;
+      IF wrong THEN Leave(link) END
+    END
+  END;
+  IF start > 0 THEN links[link].in := Part(data, start, LEN(data) - start) END
+END Digest;
+
+PROCEDURE Hear(link: INTEGER);
+VAR block: ARRAY 65536 OF BYTE; code, n: INTEGER; piece: BYTES;
+BEGIN
+  REPEAT
+    code := TCP.ReadSome(links[link].stream, block, 0, LEN(block), n);
+    IF (code = IO.Ok) & (n > 0) THEN
+      ASSERT(M.Freeze(block, n, piece) = M.Ok); links[link].in := links[link].in + piece; Time.Now(clock, links[link].heard)
+    END
+  UNTIL (code # IO.Ok) OR (n = 0);
+  IF LEN(links[link].in) > 0 THEN Digest(link) END;
+  IF code # IO.WouldBlock THEN Leave(link) END
+END Hear;
+
+(* TRUE if there is more to send. *)
+PROCEDURE Speak(link: INTEGER): BOOLEAN;
+VAR block: ARRAY 65536 OF BYTE; part: B.Range; code, n: INTEGER; blank: Link;
+BEGIN
+  code := IO.Ok;
+  WHILE (code = IO.Ok) & (links[link].sent < LEN(links[link].out)) DO
+    part.start := links[link].sent; part.count := LEN(links[link].out) - part.start;
+    IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(M.CopyFrom(links[link].out, part, block, 0));
+    code := TCP.WriteSome(links[link].stream, block, 0, part.count, n); INC(links[link].sent, n)
+  END;
+  IF code = IO.WouldBlock THEN code := IO.Ok ELSIF code # IO.Ok THEN Leave(link) END;
+  IF links[link].sent = LEN(links[link].out) THEN links[link].out := BYTES(""::bytes); links[link].sent := 0 END;
+  IF links[link].closing & ((LEN(links[link].out) = 0) OR (code # IO.Ok)) THEN
+    ASSERT(TCP.Unwatch(events, links[link].stream) = IO.Ok); ASSERT(TCP.Close(links[link].stream) = IO.Ok); links[link] := blank
+  END
+RETURN LEN(links[link].out) > 0
+END Speak;
+
+PROCEDURE Welcome(VAR listener: TCP.Listener);
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < Links) & links[i].used DO INC(i) END;
+  IF i < Links THEN
+    IF TCP.Accept(listener, links[i].stream) = IO.Ok THEN
+      ASSERT(TCP.SetNoDelay(links[i].stream, TRUE) = IO.Ok); links[i].used := TRUE; Time.Now(clock, links[i].heard);
+      ASSERT(TCP.Watch(events, links[i].stream, TCP.Readable, i + 3) = IO.Ok)
+    END
+  END
+END Welcome;
+
+PROCEDURE Silent(link: INTEGER): BOOLEAN;
+VAR took: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, links[link].heard, took))
+RETURN (links[link].keep > 0) & (Time.InMilliseconds(took) > 1500 * links[link].keep)            (* [3.1.2-24] *)
+END Silent;
+
+PROCEDURE Four(n: INTEGER): BYTES;
+RETURN Two(n DIV 65536) + Two(n MOD 65536)
+END Four;
+
+(* Tell the test at this port where the broker listens. Serve until the test writes something or is gone, and answer
+   with the numbers of violations and of hang-ups by chance. perMille is the chance of one. *)
+PROCEDURE Serve*(test, perMille: INTEGER);
+VAR listener: TCP.Listener; control: TCP.Stream; port, i, key, flags, code, wait: INTEGER; going, more: BOOLEAN; blank: Link;
+BEGIN
+  chaos := perMille; Random.Seed(random, 20261226); Wire.Listen(listener, port); Wire.Connect(control, test);
+  ASSERT(Wire.Write(control, Four(port))); ASSERT(S.FromHost(E.Create(events)) = IO.Ok);
+  ASSERT(TCP.WatchListener(events, listener, 1) = IO.Ok); ASSERT(TCP.Watch(events, control, TCP.Readable, 2) = IO.Ok);
+  going := TRUE; wait := Patience;
+  WHILE going DO
+    code := S.FromHost(E.Wait(events, wait, key, flags)); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock));
+    IF code # IO.Ok THEN key := 0 END;
+    IF key = 1 THEN Welcome(listener) ELSIF key = 2 THEN going := FALSE
+    ELSIF key > 2 THEN IF links[key - 3].used & ~links[key - 3].closing THEN Hear(key - 3) END
+    END;
+    more := FALSE;
+    FOR i := 0 TO Links - 1 DO
+      IF links[i].used THEN IF Silent(i) THEN Leave(i) END; more := Speak(i) OR more END
+    END;
+    IF more THEN wait := 1 ELSE wait := Patience END
+  END;
+  code := ORD(Wire.Write(control, Four(violations) + Four(hangups)));
+  FOR i := 0 TO Links - 1 DO IF links[i].used THEN code := TCP.Close(links[i].stream) END; links[i] := blank END;
+  FOR i := 1 TO Sessions - 1 DO Remove(i) END; WHILE retained # 0 DO retained := Drop(retained) END; body := BYTES(""::bytes);
+  code := TCP.Close(control); ASSERT(TCP.CloseListener(listener) = IO.Ok); ASSERT(S.FromHost(E.Close(events)) = IO.Ok)
+END Serve;
+END Broker.

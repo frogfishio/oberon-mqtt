@@ -1,0 +1,182 @@
+MODULE Broken;
+(* Connections that fail: when, with which status, what is kept, and what Reconnect
+   does with it. *)
+IMPORT MQTT, Peer, Wire, Text, TCP := Net.TCP, IO, IO.Console;
+
+CONST
+  First = "32 07 00 01 74 00 01 68 69";     (* t: hi, as the client publishes it *)
+  Again = "3a 07 00 01 74 00 01 68 69";     (* the same with DUP *)
+
+VAR c: MQTT.Client; o: MQTT.Options;
+
+PROCEDURE Kept(kept, uncertain: INTEGER);
+BEGIN ASSERT(~MQTT.Connected(c)); ASSERT(MQTT.Unacknowledged(c) = kept); ASSERT(MQTT.Uncertain(c) = uncertain)
+END Kept;
+
+(* Publish on a connection that keeps its session, and lose it before the PUBACK. *)
+PROCEDURE Fail(clean: BOOLEAN);
+BEGIN
+  Peer.Defaults(o); o.cleanSession := clean; Peer.OpenWith(c, o); Peer.Hear(9); Peer.Hang; Peer.Go;
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Lost)); ASSERT(Peer.Heard(First)); Kept(1, 1)
+END Fail;
+
+PROCEDURE Resuming;
+VAR m: MQTT.Message;
+BEGIN
+  Fail(FALSE); Peer.Greet("20 02 01 00"); Peer.Hear(9); Peer.Say("40 02 00 01"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Ok)); ASSERT(MQTT.SessionPresent(c)); ASSERT(Peer.Heard("10 0d 00 04 4d 51 54 54 04 00 00 3c 00 01 63"));
+  ASSERT(Peer.Heard(Again)); ASSERT((MQTT.Unacknowledged(c) = 0) & (MQTT.Uncertain(c) = 0)); Peer.Shut(c, "");
+  (* The server lost the session. The message goes out all the same. *)
+  Fail(FALSE); Peer.Greet("20 02 00 00"); Peer.Hear(9); Peer.Say("40 02 00 01"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Ok)); ASSERT(~MQTT.SessionPresent(c)); ASSERT(LEN(Peer.HeardBytes()) = 15); ASSERT(Peer.Heard(Again));
+  Peer.Shut(c, "");
+  (* Nothing of a clean session is used again: a new identifier, and no DUP. *)
+  Fail(TRUE); Peer.Greet("20 02 00 00"); Peer.Hear(9); Peer.Say("40 02 00 02"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Ok)); ASSERT(LEN(Peer.HeardBytes()) = 15); ASSERT(Peer.Heard("32 07 00 01 74 00 02 68 69"));
+  ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.NoMessage)); Peer.Shut(c, "")
+END Resuming;
+
+(* Messages published while there is no connection are kept too, in order, and marked
+   as repeated only if they may have arrived. *)
+PROCEDURE Several;
+BEGIN
+  Fail(FALSE); ASSERT(Peer.Is(MQTT.Publish(c, "u", "", 1), MQTT.Lost)); ASSERT(Peer.Is(MQTT.Publish(c, "v", "", 0), MQTT.Lost)); Kept(2, 1);
+  ASSERT(Peer.Is(MQTT.Publish(c, "v/#", "", 1), MQTT.Syntax)); Kept(2, 1);
+  (* Refused, silent, broken and strange servers change nothing. *)
+  Peer.Greet("20 02 00 03"); Peer.Hang; Peer.Go; ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Unavailable)); Kept(2, 1);
+  Peer.Greet(""); Peer.Hang; Peer.Go; ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Lost)); Kept(2, 1);
+  Peer.Greet("20 02 02 00"); Peer.Go; ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Corrupt)); Kept(2, 1);
+  (* The first is acknowledged, and then the connection breaks again. *)
+  Peer.Greet("20 02 01 00"); Peer.Hear(16); Peer.Say("40 02 00 01"); Peer.Hang; Peer.Go;
+  ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Lost)); Kept(1, 1); ASSERT(LEN(Peer.HeardBytes()) = 15); ASSERT(Peer.Heard(Again + "32 05 00 01 75 00 02"));
+  Peer.Greet("20 02 01 00"); Peer.Hear(7); Peer.Say("40 02 00 02"); Peer.Hear(7); Peer.Say("40 02 00 03"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Ok)); ASSERT(MQTT.Unacknowledged(c) = 0); ASSERT(Peer.Is(MQTT.Publish(c, "w", "", 1), MQTT.Ok));
+  ASSERT(LEN(Peer.HeardBytes()) = 15); ASSERT(Peer.Heard("3a 05 00 01 75 00 02")); ASSERT(Peer.Heard("32 05 00 01 77 00 03"));
+  Peer.Shut(c, "");
+  (* Close and Connect forget what is kept. *)
+  Fail(FALSE); Peer.Open(c); ASSERT(MQTT.Unacknowledged(c) = 0); Peer.Shut(c, "");
+  Fail(FALSE); MQTT.Close(c); ASSERT(MQTT.Unacknowledged(c) = 0)
+END Several;
+
+(* A connection that ended while nobody used it. How soon that has arrived, nobody can say: the message is lost either way, but only if it
+   has is it certain that the server did not get it. So there are more tries, with ever longer waits between, until one of them sees it in
+   time. The first ones do, and the longest wait of 8 seconds only ends a test that would never end. tests/endless checks the rest without
+   a clock. *)
+PROCEDURE Noticed(): BOOLEAN;
+VAR wait, tries: INTEGER; seen: BOOLEAN;
+BEGIN
+  wait := 1;
+  WHILE ~seen & (wait <= 8192) DO
+    Peer.Open(c); Peer.Hang; Peer.Go; Peer.Settle; Wire.Sleep(wait); wait := 2 * wait;
+    ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Lost)); ASSERT(~MQTT.Connected(c) & (MQTT.Unacknowledged(c) = 1) & (MQTT.Uncertain(c) <= 1)); seen := MQTT.Uncertain(c) = 0; MQTT.Close(c); INC(tries)
+  END;
+  ASSERT(Console.PrintLine("Broken.Noticed: tries " + Text.FromInt(tries)) = IO.Ok)   (* usually one or two *)
+RETURN seen
+END Noticed;
+
+PROCEDURE Idle;
+VAR m: MQTT.Message; granted: INTEGER;
+BEGIN
+  ASSERT(Noticed()); (* the end of a real connection *)
+  Peer.Open(c); Peer.Hang; Peer.Go; ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), MQTT.Lost)); ASSERT(Peer.Is(MQTT.Receive(c, 5000, m), MQTT.Lost));
+  granted := 7; ASSERT((MQTT.Subscribe(c, "t", 0, granted) = MQTT.Lost) & (granted = 7)); ASSERT(Peer.Is(MQTT.Acknowledge(c), MQTT.Lost));
+  ASSERT(Peer.Is(MQTT.Unsubscribe(c, "t"), MQTT.Lost)); MQTT.Close(c)
+END Idle;
+
+(* What arrived before the end is given first. It cannot be acknowledged any more. A
+   server that has the session sends the QoS 1 messages again, so they are dropped then. *)
+PROCEDURE Leftovers(present: BOOLEAN);
+VAR m: MQTT.Message;
+BEGIN
+  Peer.Scene("Broken.Leftovers");
+  Peer.Defaults(o); o.cleanSession := FALSE; Peer.OpenWith(c, o);
+  Peer.Say("32 05 00 01 61 00 07 30 03 00 01 62 32 05 00 01 63 00 08"); Peer.Hang; Peer.Go;
+  ASSERT((MQTT.Receive(c, 5000, m) = MQTT.Ok) & (m.topic = "a")); ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Lost));
+  IF present THEN Peer.Greet("20 02 01 00") ELSE Peer.Greet("20 02 00 00") END;
+  Peer.Hear(9); Peer.Say("40 02 00 01"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Ok)); ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "b"));
+  IF ~present THEN ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "c")) END;
+  ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.NoMessage));  (* c is not kept if the server has the session: it comes again *)
+  ASSERT(LEN(Peer.HeardBytes()) = 15); ASSERT(LEN(Peer.HeardBytes()) = 9); Peer.Shut(c, "")
+END Leftovers;
+
+PROCEDURE Ending;
+VAR m: MQTT.Message;
+BEGIN
+  Peer.Open(c); Peer.Say("32 05 00 01 61 00 07 30 03 00 01 62"); Peer.Hear(9); Peer.Hang; Peer.Go;
+  ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Lost));
+  ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "a")); ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "b"));
+  ASSERT(Peer.Is(MQTT.Receive(c, 0, m), MQTT.Lost)); ASSERT(m.topic = "b"); MQTT.Close(c)
+END Ending;
+
+(* Split bytes at cut, say the first part, and then hang up or go on after a pause. *)
+PROCEDURE Say(hex: STRING; cut: INTEGER; whole: BOOLEAN);
+VAR part: STRING;
+BEGIN
+  ASSERT(Text.Substr(hex, 0, 2 * cut, part)); Peer.Say(part);
+  IF whole THEN Peer.Pause(3); ASSERT(Text.Substr(hex, 2 * cut, LEN(hex) - 2 * cut, part)); Peer.Say(part)
+  ELSE Peer.Hang
+  END
+END Say;
+
+(* Every answer of the server, cut at every byte. *)
+PROCEDURE Cuts;
+VAR cut, granted, i: INTEGER; m: MQTT.Message; whole: BOOLEAN;
+BEGIN
+  Peer.Defaults(o);
+  FOR i := 0 TO 1 DO
+    whole := i = 1;
+    FOR cut := 0 TO 3 DO
+      Peer.Accept; Peer.Hear(15); Say("20020000", cut, whole); Peer.Go;
+      ASSERT((MQTT.ConnectWith(c, "127.0.0.1", Peer.port, o) = MQTT.Ok) = whole); ASSERT(MQTT.Connected(c) = whole);
+      IF whole THEN
+        ASSERT(LEN(Peer.HeardBytes()) = 15); Peer.Hear(9); Say("40020001", cut, TRUE); Peer.Go; ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Ok));
+        ASSERT(LEN(Peer.HeardBytes()) = 9); Peer.Shut(c, "")
+      ELSE
+        Peer.Open(c); Peer.Hear(9); Say("40020001", cut, FALSE); Peer.Go; ASSERT(Peer.Is(MQTT.Publish(c, "t", "hi", 1), MQTT.Lost)); Kept(1, 1); MQTT.Close(c);
+        Peer.Open(c); Peer.Hear(7); Say("b0020001", cut, FALSE); Peer.Go; ASSERT(Peer.Is(MQTT.Unsubscribe(c, "t"), MQTT.Lost)); MQTT.Close(c)
+      END
+    END;
+    FOR cut := 0 TO 4 DO
+      Peer.Open(c); Peer.Hear(8); Say("9003000101", cut, whole); Peer.Go; granted := 7;
+      IF whole THEN
+        ASSERT((MQTT.Subscribe(c, "t", 1, granted) = MQTT.Ok) & (granted = 1)); ASSERT(LEN(Peer.HeardBytes()) = 8); Peer.Shut(c, "")
+      ELSE ASSERT((MQTT.Subscribe(c, "t", 1, granted) = MQTT.Lost) & (granted = 7)); MQTT.Close(c)
+      END
+    END;
+    FOR cut := 0 TO 8 DO
+      Peer.Open(c); Say("320700017400076869", cut, whole); Peer.Go;
+      IF whole THEN ASSERT((MQTT.Receive(c, 5000, m) = MQTT.Ok) & (m.topic = "t") & (LEN(m.payload) = 2)); Peer.Shut(c, "")
+      ELSE m.topic := "old"; ASSERT((MQTT.Receive(c, 5000, m) = MQTT.Lost) & (m.topic = "old")); MQTT.Close(c)
+      END
+    END
+  END
+END Cuts;
+
+(* The server sends before it has read all, and so does the client. What the system does not take whole is in tests/endless. *)
+PROCEDURE Together;
+CONST Size = 200000; Front = 9;   (* the bytes before the payload *)
+VAR data, wire: BYTES; text: STRING; m: MQTT.Message; i: INTEGER;
+BEGIN
+  ASSERT(Text.Repeat("0123456789", Size DIV 10, text)); data := Text.Encode(text); Peer.Open(c);
+  Peer.Hear(3); Peer.Say("30 c3 9a 0c 00 01 62"); Peer.SayBytes(data); Peer.Hear(Size + Front - 3); Peer.Say("40 02 00 01"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.PublishBytes(c, "t", data, 1), MQTT.Ok)); ASSERT((MQTT.Receive(c, 5000, m) = MQTT.Ok) & (m.topic = "b") & (m.payload = data));
+  ASSERT(Peer.Heard("32 c5 9a")); wire := Peer.HeardBytes(); ASSERT(LEN(wire) = Size + Front - 3);
+  FOR i := 0 TO Size - 1 DO ASSERT(wire[Front - 3 + i] = data[i]) END;
+  Peer.Shut(c, "")
+END Together;
+
+PROCEDURE Unreachable;
+VAR listener: TCP.Listener; port: INTEGER;
+BEGIN
+  Wire.Listen(listener, port); ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  ASSERT(Peer.Is(MQTT.Connect(c, "127.0.0.1", port, "c"), MQTT.CannotOpen)); ASSERT(~MQTT.Connected(c)); ASSERT(Peer.Is(MQTT.Reconnect(c), MQTT.Closed));
+  (* A broken client stays what it was if Connect fails. *)
+  Fail(FALSE); ASSERT(Peer.Is(MQTT.Connect(c, "127.0.0.1", port, "c"), MQTT.CannotOpen)); Kept(1, 1); MQTT.Close(c)
+END Unreachable;
+
+PROCEDURE Run*;
+BEGIN
+  Peer.Scene("Broken.Resuming"); Resuming; Peer.Scene("Broken.Several"); Several; Peer.Scene("Broken.Idle"); Idle; Leftovers(TRUE); Leftovers(FALSE); Peer.Scene("Broken.Ending"); Ending; Peer.Scene("Broken.Cuts"); Cuts; Peer.Scene("Broken.Together"); Together; Peer.Scene("Broken.Unreachable"); Unreachable
+END Run;
+END Broken.

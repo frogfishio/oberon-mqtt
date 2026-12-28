@@ -1,0 +1,208 @@
+MODULE Cases;
+(* Inputs written by hand, and inputs by chance with a fixed seed. *)
+IMPORT Check, O := Oracle, M := Maker, P := MQTT.Packet;
+
+CONST Texts = 19;
+
+(* ---- Reading ---- *)
+
+PROCEDURE Two(first, a, b: INTEGER);
+BEGIN M.Clear; M.Byte(a); M.Byte(b); M.Close(0, first, 0); Check.Reading
+END Two;
+
+PROCEDURE Heads;
+CONST Two7 = 128; Two14 = 16384; Two21 = 2097152;
+VAR first, n: INTEGER; sizes: ARRAY 7 OF INTEGER;
+BEGIN
+  M.Clear; Check.Reading;
+  FOR first := 0 TO 255 DO
+    M.Clear; M.Byte(first); M.Byte(0); Check.Reading;
+    M.Clear; M.Byte(first); M.Say("\u{2}\0\u{1}"::bytes); Check.Reading;
+    M.Clear; M.Byte(first); M.Say("\u{5}\0\u{1}a\0\u{1}"::bytes); Check.Reading
+  END;
+  (* The borders of table 2.4, and lengths that go on for too long. *)
+  sizes[0] := Two7 - 1; sizes[1] := Two7; sizes[2] := Two14 - 1; sizes[3] := Two14; sizes[4] := Two21 - 1; sizes[5] := Two21;
+  sizes[6] := P.MaxPacket;
+  FOR n := 0 TO 6 DO M.Clear; M.Byte(30H); M.Length(sizes[n], 0); M.Say("\0\u{1}a"::bytes); Check.Reading END;
+  M.Clear; M.Byte(30H); FOR n := 1 TO 4 DO M.Byte(255) END; M.Byte(1); Check.Reading;
+  M.Clear; M.Byte(30H); FOR n := 1 TO 4 DO M.Byte(128) END; M.Byte(0); Check.Reading;
+  M.Clear; M.Byte(0D0H); FOR n := 1 TO 3 DO M.Byte(128) END; M.Byte(0); Check.Reading;
+  M.Clear; M.Byte(0D0H); FOR n := 1 TO 4 DO M.Byte(128) END; Check.Reading
+END Heads;
+
+PROCEDURE Answers;
+VAR a, b, codes: ARRAY 8 OF INTEGER; i, k, id, first: INTEGER;
+BEGIN
+  a[1] := 1; a[2] := 2; a[3] := 3; a[4] := 128; a[5] := 255; b[1] := 1; b[2] := 5; b[3] := 6; b[4] := 128; b[5] := 255;
+  FOR i := 0 TO 5 DO FOR k := 0 TO 5 DO Two(20H, a[i], b[k]) END END;
+  codes[1] := 1; codes[2] := 2; codes[3] := 3; codes[4] := 127; codes[5] := 128; codes[6] := 129; codes[7] := 255;
+  FOR i := 0 TO 7 DO M.Clear; M.Say("\0\u{1}\u{1}"::bytes); M.Byte(codes[i]); M.Close(0, 90H, 0); Check.Reading END;
+  FOR id := 0 TO 7 BY 7 DO
+    FOR i := 0 TO 2 DO
+      IF i = 0 THEN first := 40H ELSIF i = 1 THEN first := 90H ELSE first := 0B0H END;
+      FOR k := 0 TO 4 DO
+        M.Clear; M.Byte(0); M.Byte(id); M.Byte(1); M.Byte(1); M.Cut(k); M.Close(0, first, 0); Check.Reading
+      END
+    END
+  END
+END Answers;
+
+(* Names that are at the border of what is allowed: the first 13 are no topic, the others are. *)
+PROCEDURE Text(n: INTEGER);
+BEGIN
+  CASE n OF
+    0: M.Byte(0)
+  | 1: M.Say("a\0b"::bytes)
+  | 2: M.Say("a+"::bytes)
+  | 3: M.Say("+"::bytes)
+  | 4: M.Say("#"::bytes)
+  | 5: M.Say("a/#"::bytes)
+  | 6: M.Byte(0C0H); M.Byte(80H)                                       (* U+0000, too long *)
+  | 7: M.Byte(0EDH); M.Byte(0A0H); M.Byte(80H)                         (* a surrogate *)
+  | 8: M.Byte(255)
+  | 9: M.Byte(0C3H)
+  | 10: M.Byte(0F4H); M.Byte(90H); M.Byte(80H); M.Byte(80H)            (* above U+10FFFF *)
+  | 11: M.Byte(0E2H); M.Byte(82H)
+  | 12: M.Byte(0F0H); M.Byte(80H); M.Byte(80H); M.Byte(80H)
+  | 13: M.Byte(127)
+  | 14: M.Say("\u{D7FF}\u{E000}\u{FFFF}"::bytes)
+  | 15: M.Say("\u{10FFFF}"::bytes)
+  | 16: M.Say("//"::bytes)
+  | 17: M.Say("a/"::bytes)
+  | 18: M.Say("$"::bytes)
+  END
+END Text;
+
+PROCEDURE Topics;
+VAR n, size, start: INTEGER;
+BEGIN
+  FOR n := 0 TO Texts - 1 DO
+    M.Clear; Text(n); size := M.used; M.Clear; M.Number(size); Text(n); M.Byte(120); M.Close(0, 30H, 0); Check.Reading;
+    M.Clear; M.Number(size); Text(n); M.Number(9); M.Close(0, 32H, 0); Check.Reading
+  END;
+  M.Clear; M.Say("\0\u{1}a\0\0x"::bytes); M.Close(0, 32H, 0); Check.Reading;
+  (* A topic that is as long as the packet, or longer. *)
+  FOR size := 0 TO 7 DO
+    FOR start := 30H TO 32H BY 2 DO M.Clear; M.Number(size); M.Say("abcd"::bytes); M.Close(0, start, 0); Check.Reading END;
+    M.Clear; M.Say("\0\0abc"::bytes); IF size < 5 THEN M.Cut(size) END; M.Close(0, 30H, 0); Check.Reading
+  END
+END Topics;
+
+(* Whole and damaged packets, and limits that are just enough or one too small. *)
+PROCEDURE ByChance(cases: INTEGER);
+VAR i, k, count, limit: INTEGER;
+BEGIN
+  FOR i := 0 TO cases - 1 DO
+    count := M.Below(4); IF count = 0 THEN count := 1 ELSIF count = 3 THEN count := 4 END;
+    M.Clear; FOR k := 1 TO count DO M.Packet END; limit := P.MaxPacket;
+    IF (i MOD 4 = 1) OR (i MOD 4 = 2) THEN M.Damage
+    ELSIF i MOD 4 = 3 THEN limit := M.longest - M.Below(2); IF limit < 0 THEN limit := 0 END
+    END;
+    Check.SetLimit(limit); Check.Reading
+  END;
+  Check.SetLimit(P.MaxPacket)
+END ByChance;
+
+(* ---- Matching ---- *)
+
+PROCEDURE Match(filter, topic: ARRAY OF BYTE);
+VAR f: O.Block; size: INTEGER;
+BEGIN M.Clear; M.Say(filter); f := M.wire; size := M.used; M.Clear; M.Say(topic); Check.Matching(f, size, M.wire, M.used)
+END Match;
+
+(* The examples of section 4.7, which say what each filter matches. *)
+PROCEDURE Named;
+CONST Player = "sport/tennis/player1"::bytes;
+
+  PROCEDURE Yes(filter, topic: ARRAY OF BYTE);
+  VAR before: INTEGER;
+  BEGIN before := Check.matched; Match(filter, topic); ASSERT(Check.matched = before + 1)
+  END Yes;
+
+  PROCEDURE No(filter, topic: ARRAY OF BYTE);
+  VAR before: INTEGER;
+  BEGIN before := Check.matched; Match(filter, topic); ASSERT(Check.matched = before)
+  END No;
+
+BEGIN
+  Yes("sport/tennis/player1/#"::bytes, Player); Yes("sport/tennis/player1/#"::bytes, "sport/tennis/player1/ranking"::bytes);
+  Yes("sport/tennis/player1/#"::bytes, "sport/tennis/player1/score/wimbledon"::bytes); Yes("sport/#"::bytes, "sport"::bytes);
+  Yes("#"::bytes, "a/b"::bytes); No("sport/tennis#"::bytes, "sport/tennis"::bytes);
+  No("sport/tennis/#/ranking"::bytes, "sport/tennis/x/ranking"::bytes); Yes("sport/tennis/+"::bytes, Player);
+  No("sport/tennis/+"::bytes, "sport/tennis/player1/ranking"::bytes); No("sport/+"::bytes, "sport"::bytes);
+  Yes("sport/+"::bytes, "sport/"::bytes); Yes("+"::bytes, "a"::bytes); Yes("+/tennis/#"::bytes, "x/tennis"::bytes);
+  No("sport+"::bytes, "sport1"::bytes); Yes("sport/+/player1"::bytes, Player); Yes("+/+"::bytes, "/finance"::bytes);
+  Yes("/+"::bytes, "/finance"::bytes); No("+"::bytes, "/finance"::bytes); No("#"::bytes, "$SYS/a"::bytes);
+  No("+/monitor/Clients"::bytes, "$SYS/monitor/Clients"::bytes); Yes("$SYS/#"::bytes, "$SYS/"::bytes);
+  Yes("$SYS/monitor/+"::bytes, "$SYS/monitor/Clients"::bytes); No("ACCOUNTS"::bytes, "Accounts"::bytes);
+  Yes("a/$b"::bytes, "a/$b"::bytes); Yes("+/$b"::bytes, "a/$b"::bytes); No("a/#"::bytes, "ab"::bytes);
+  No("a/+/#"::bytes, "a"::bytes); Yes("a/+/#"::bytes, "a/"::bytes)
+END Named;
+
+(* A topic of up to four levels, and a filter made from it that often matches. *)
+PROCEDURE Pair(VAR filter: O.Block; VAR size: INTEGER);
+VAR topic, wild: O.Block; tSize, levels, i, k, start, at: INTEGER;
+
+  PROCEDURE Wild(b: INTEGER);
+  BEGIN wild[at] := b; INC(at)
+  END Wild;
+
+BEGIN
+  M.Clear; levels := 1 + M.Below(4); at := 0;
+  FOR i := 1 TO levels DO
+    IF i > 1 THEN M.Byte(47) END; start := M.used;
+    CASE M.Below(6) OF
+      0: M.Byte(97) | 1: M.Byte(98) | 2: M.Say("ab"::bytes) | 3: M.Cut(start) | 4: M.Byte(36) | 5: M.Say("\u{E9}"::bytes)
+    END;
+    IF i > 1 THEN Wild(47) END;
+    CASE M.Below(4) OF
+      0, 1: FOR k := start TO M.used - 1 DO Wild(M.wire[k]) END
+    | 2: Wild(43)
+    | 3: Wild(97)
+    END
+  END;
+  topic := M.wire; tSize := M.used;
+  CASE M.Below(8) OF
+    0, 1: Wild(47); Wild(35)
+  | 2, 3: WHILE (at > 0) & (wild[at - 1] # 47) DO DEC(at) END; Wild(35)
+  | 4: Wild(47)
+  | 5: Wild(47); IF M.Below(2) = 0 THEN Wild(97) ELSE Wild(43) END
+  ELSE
+  END;
+  M.Clear; FOR i := 0 TO at - 1 DO M.Byte(wild[i]) END;
+  IF M.Below(20) < 3 THEN                                                (* a sign in the wrong place *)
+    k := M.Below(at + 1); start := M.Below(3); M.Clear;
+    FOR i := 0 TO at DO
+      IF i = k THEN IF start = 0 THEN M.Byte(43) ELSIF start = 1 THEN M.Byte(35) ELSE M.Byte(47) END END;
+      IF i < at THEN M.Byte(wild[i]) END
+    END
+  END;
+  filter := M.wire; size := M.used;
+  M.Clear; FOR i := 0 TO tSize - 1 DO M.Byte(topic[i]) END
+END Pair;
+
+PROCEDURE Matching;
+VAR a, text: O.Block; n, size, aSize: INTEGER;
+BEGIN
+  Named; Match(""::bytes, "a"::bytes); Match("a"::bytes, ""::bytes);
+  FOR n := 0 TO Texts - 1 DO
+    M.Clear; Text(n); text := M.wire; size := M.used; M.Clear; M.Byte(97); a := M.wire; aSize := 1;
+    Check.Matching(text, size, a, aSize); a[0] := 35; Check.Matching(a, aSize, text, size); Check.Matching(text, size, text, size)
+  END;
+  WHILE Check.matchings < 1000 DO Pair(a, size); Check.Matching(a, size, M.wire, M.used) END
+END Matching;
+
+(* ---- All ---- *)
+
+PROCEDURE Run*;
+VAR i, qos: INTEGER;
+BEGIN
+  M.Seed(20261226); Heads; Answers; Topics; ByChance(700);
+  FOR i := 1 TO 60 DO Check.Connecting; Check.Publishing END;
+  FOR qos := 0 TO 1 DO
+    Check.Filtering(1, "a"::bytes, qos); Check.Filtering(1, "#"::bytes, qos); Check.Filtering(5, "+/a/#"::bytes, qos);
+    FOR i := 121 TO 124 DO Check.Filtering(i, "x"::bytes, qos) END; Check.Filtering(200, "x"::bytes, qos)
+  END;
+  Matching
+END Run;
+END Cases.

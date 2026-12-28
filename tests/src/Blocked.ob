@@ -1,0 +1,50 @@
+MODULE Blocked;
+(* The client cannot write on: a real system holds no more. Only for Linux, see Wire.Fits. tests/endless has the same scenes with a
+   stand-in, on every system. *)
+IMPORT MQTT, Peer, Wire;
+
+VAR c: MQTT.Client; data: BYTES;
+
+(* longestMillis keeps a client that forgets its time from hanging here. *)
+PROCEDURE Open(timeout, longest: INTEGER);
+VAR o: MQTT.Options;
+BEGIN Peer.Defaults(o); o.timeoutMillis := timeout; o.longestMillis := longest; Peer.OpenWith(c, o)
+END Open;
+
+(* A message that never left whole cannot have arrived. *)
+PROCEDURE Ends(qos, want: INTEGER);
+BEGIN ASSERT(Peer.Is(MQTT.PublishBytes(c, "t", data, qos), want)); ASSERT(~MQTT.Connected(c)); ASSERT((MQTT.Unacknowledged(c) = qos) & (MQTT.Uncertain(c) = 0)); MQTT.Close(c)
+END Ends;
+
+(* The head of a PUBLISH to b that carries so many bytes, at least 2 MiB. *)
+PROCEDURE Head(count: INTEGER): BYTES;
+VAR head: ARRAY 8 OF BYTE; size: INTEGER;
+BEGIN
+  size := count + 3; head[0] := 30H; head[1] := 128 + size MOD 128; head[2] := 128 + size DIV 128 MOD 128; head[3] := 128 + size DIV 16384 MOD 128; head[4] := size DIV 2097152;
+  head[6] := 1; head[7] := ORD("b")
+RETURN BYTES(head)
+END Head;
+
+(* Both sides send much, and read only after that. *)
+PROCEDURE Together;
+VAR m: MQTT.Message; wire: BYTES; i: INTEGER;
+BEGIN
+  Open(30000, 30000); Peer.Hear(3); Peer.SayBytes(Head(LEN(data))); Peer.Pause(500); Peer.SayBytes(data); Peer.Hear(LEN(data) + 7); Peer.Say("40 02 00 01"); Peer.Go;
+  ASSERT(Peer.Is(MQTT.PublishBytes(c, "t", data, 1), MQTT.Ok)); ASSERT((MQTT.Receive(c, 0, m) = MQTT.Ok) & (m.topic = "b") & (m.payload = data));
+  ASSERT(Peer.Heard("32 85 80")); wire := Peer.HeardBytes(); ASSERT(LEN(wire) = LEN(data) + 7); FOR i := 0 TO LEN(data) - 1 DO ASSERT(wire[7 + i] = data[i]) END;
+  Peer.Shut(c, "")
+END Together;
+
+PROCEDURE Run*;
+VAR block: ARRAY 65536 OF BYTE; i, x, size: INTEGER;
+BEGIN
+  IF Wire.TooMany("Blocked", size) THEN
+    x := 1; FOR i := 0 TO LEN(block) - 1 DO x := (x * 1103515245 + 12345) MOD 2147483648; block[i] := x DIV 65536 MOD 256 END;
+    FOR i := 1 TO size DIV LEN(block) DO data := data + BYTES(block) END;
+    Peer.Scene("Blocked, silent"); Open(200, 5000); Ends(1, MQTT.Timeout); Open(200, 5000); Ends(0, MQTT.Timeout);
+    Peer.Scene("Blocked, a lie"); Open(5000, 30000); Peer.Hear(100); Peer.Say("40 02 00 01"); Peer.Go; Ends(1, MQTT.Corrupt);
+    Peer.Scene("Blocked, hung up"); Open(5000, 30000); Peer.Hear(100); Peer.Hang; Peer.Go; Ends(1, MQTT.Lost);
+    Peer.Scene("Blocked.Together"); Together
+  END
+END Run;
+END Blocked.

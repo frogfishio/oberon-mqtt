@@ -1,0 +1,22 @@
+MODULE Main;
+(* Without arguments these are the tests. They start this program again as their servers: with a port it is Peer, and
+   with a port and a chance it is Broker. *)
+IMPORT Peer, Wire, Broker, Calls, Broken, Blocked, Hosts, Rules, Times, Storm, Many, Process, Text;
+
+PROCEDURE Number(index: INTEGER): INTEGER;
+VAR arg: STRING; n, at: INTEGER;
+BEGIN ASSERT(Process.Argument(index, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, n, at) = 0)
+RETURN n
+END Number;
+
+PROCEDURE main(): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 1 THEN Peer.Serve(Number(0))
+  ELSIF Process.ArgumentCount() = 2 THEN Broker.Serve(Number(0), Number(1))
+  ELSIF ~Wire.Fits() THEN code := 3   (* neither passed nor failed *)
+  ELSE Peer.Start; Calls.Run; Broken.Run; Hosts.Run; Rules.Run; Times.Run; Storm.Run; Many.Run; Blocked.Run; Times.Slow; Peer.Stop
+  END
+RETURN code
+END main;
+END Main.
