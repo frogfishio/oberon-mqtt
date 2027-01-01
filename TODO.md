@@ -33,3 +33,11 @@ Declare compile-time maxima for packet bytes and outstanding packet count. Reser
 - [ ] Implement CONNECT, CONNACK, PUBLISH, PUBACK, PINGREQ, PINGRESP and DISCONNECT, then SUBSCRIBE and SUBACK. Reject NUL and invalid UTF-8 in topic names and wildcard publish targets. Allow arbitrary binary payloads. Test back-to-back packets with one-byte output windows.
 - [ ] Allocate nonzero packet IDs without reuse while live. With capacity one, reject a second QoS 1 publish until PUBACK. Drop the transport after writing the first publish. Resume an existing session with the same ID and DUP set. Require an explicit policy after session loss. Report possible duplicates to applications. Never promise exactly-once delivery for QoS 1.
 - [ ] Inject monotonic time to exercise keepalive, ping timeout and bounded reconnect backoff. Reset only on confirmed session state. A missing reply produces Timeout, invalid packet syntax ProtocolError, and unrecoverable session loss SessionLost. No real broker or wall-clock sleep is needed for deterministic tests.
+
+## 078 · mqtt · telemetry subscriber
+
+Reconnect a subscriber and verify delivery behaviour.
+
+After SUBACK for a/b, interrupt delivery before PUBACK and resume a persistent session. Allow redelivery with DUP and report possible duplicates. On session loss require an explicit resubscribe decision. Catch accepting a stale SUBACK as a new subscription. Use a scripted broker first and checked loopback before claiming platform support.
+
+**Oberon Patterns.** Assess checked identity with this consumer. Use caller-selected limits for growth and separate portable fixture checks from provider and platform checks.
